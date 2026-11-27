@@ -46,8 +46,8 @@ IPV6_DEFAULT_ROUTE="false"
 BLOCK_HOTSPOT_IPV6="true"
 ALLOW_INBOUND_PORT="true"
 DDNS_WATCH="true"
-DDNS_INTERVAL="60"
-DDNS_STALE_SEC="180"
+DDNS_INTERVAL="25"
+DDNS_STALE_SEC="150"
 
 if [ -f "$SETTINGS_FILE" ]; then
     sed -i 's/\r$//' "$SETTINGS_FILE" 2>/dev/null
@@ -411,19 +411,78 @@ start_ddns_watch() {
         nohup "$0" __ddns_watch </dev/null >/dev/null 2>&1 &
     fi
     echo "$!" > "$WATCH_PID_FILE"
-    log_msg "Endpoint DDNS 保活守护已启动 (PID=$!, interval=${DDNS_INTERVAL}s)"
+    log_msg "基站漫游自愈与 DDNS 保活守护已启动 (PID=$!, interval=${DDNS_INTERVAL}s, stale=${DDNS_STALE_SEC}s)"
+}
+
+get_wan_signature() {
+    _wt="$1"
+    [ -z "$_wt" ] && _wt=$(detect_wan_table)
+    _v4=$(ip -4 addr show 2>/dev/null | awk '/^[0-9]+:/ {split($2,a,":"); ifc=a[1]} /inet / {if (ifc !~ /^(lo|br|wlan|ap|rndis|usb|wg|tun|dummy)/) print ifc":"$2}' | sort | tr '\n' ',')
+    _v6=$(ip -6 addr show scope global 2>/dev/null | awk '/^[0-9]+:/ {split($2,a,":"); ifc=a[1]} /inet6 / {if (ifc !~ /^(lo|br|wlan|ap|rndis|usb|wg|tun|dummy)/) print ifc":"$2}' | sort | tr '\n' ',')
+    echo "${_wt}|${_v4}|${_v6}"
 }
 
 run_ddns_watch_loop() {
     _conf=$(get_active_conf)
     _mode=$(cat "$ACTIVE_MODE_FILE" 2>/dev/null)
+    _prev_wan=$(cat "$WAN_TABLE_FLAG" 2>/dev/null)
+    [ -z "$_prev_wan" ] && _prev_wan=$(detect_wan_table)
+    _prev_sig=$(get_wan_signature "$_prev_wan")
+
     while is_iface_up; do
-        sleep "${DDNS_INTERVAL:-60}"
+        sleep "${DDNS_INTERVAL:-25}"
         is_iface_up || break
+
+        # 1. Self-heal Unisoc SFP if modem/system re-enabled it during handover
+        if [ "$DISABLE_SFP_ON_START" = "true" ] && [ -w /proc/net/sfp/enable ]; then
+            if [ "$(read_sfp_state)" = "1" ]; then
+                echo 0 > /proc/net/sfp/enable 2>/dev/null
+                log_msg "自愈守护: 检测到硬件转发被系统重新开启，已自动置回 SFP=0"
+            fi
+        fi
+
+        # 2. Detect cellular WAN table switch (e.g. sipa_eth0 <-> sipa_eth1) & IP re-registration
+        _cur_wan=$(detect_wan_table)
+        _force_flag=""
+        if [ -n "$_cur_wan" ] && [ "$_cur_wan" != "$_prev_wan" ]; then
+            clear_priority_rules "$PRIO_FWMARK"
+            ip rule add fwmark "$WG_FWMARK" lookup "$_cur_wan" priority "$PRIO_FWMARK" 2>/dev/null
+            ip -6 rule add fwmark "$WG_FWMARK" lookup "$_cur_wan" priority "$PRIO_FWMARK" 2>/dev/null
+            echo "$_cur_wan" > "$WAN_TABLE_FLAG"
+            log_msg "自愈守护: 蜂窝 WAN 路由表切换 ($_prev_wan -> $_cur_wan)，已自动同步策略路由"
+            _prev_wan="$_cur_wan"
+            _force_flag="--force"
+        fi
+
+        _cur_sig=$(get_wan_signature "$_cur_wan")
+        if [ "$_cur_sig" != "$_prev_sig" ]; then
+            case "$_cur_sig" in
+                *"||")
+                    # Signal lost inside tunnel (no cellular IP yet); record state and wait for re-attach
+                    _prev_sig="$_cur_sig"
+                    continue
+                    ;;
+                *)
+                    log_msg "自愈守护: 检测到基站重拨/蜂窝IP变更 ($_cur_sig)，立即重绑端口并恢复握手"
+                    _prev_sig="$_cur_sig"
+                    _force_flag="--force"
+                    ;;
+            esac
+        fi
+
+        # 3. Ensure WG_HOTSPOT stays at top of FORWARD if Android netd touched tethering chains
+        if [ -f "$AP_ACCESS_FLAG" ]; then
+            if ! iptables -w -S FORWARD 1 2>/dev/null | grep -q 'WG_HOTSPOT'; then
+                toggle_hotspot 1 >/dev/null 2>&1
+                log_msg "自愈守护: 检测到转发链顺序变动，已自动恢复热点转发规则"
+            fi
+        fi
+
+        # 4. Refresh endpoint & rebind client UDP socket if WAN changed or handshake went stale
         if [ "$_mode" = "userspace" ] && [ -S "$UAPI_SOCK" ]; then
-            _out=$("$BIN" refresh-endpoints --iface "$WG_IFACE" --conf "$_conf" --uapi "$UAPI_SOCK" --fwmark "$WG_FWMARK" --stale-sec "${DDNS_STALE_SEC:-180}" 2>&1)
+            _out=$("$BIN" refresh-endpoints --iface "$WG_IFACE" --conf "$_conf" --uapi "$UAPI_SOCK" --fwmark "$WG_FWMARK" --stale-sec "${DDNS_STALE_SEC:-150}" $_force_flag 2>&1)
         else
-            _out=$("$BIN" refresh-endpoints --iface "$WG_IFACE" --conf "$_conf" --fwmark "$WG_FWMARK" --stale-sec "${DDNS_STALE_SEC:-180}" 2>&1)
+            _out=$("$BIN" refresh-endpoints --iface "$WG_IFACE" --conf "$_conf" --fwmark "$WG_FWMARK" --stale-sec "${DDNS_STALE_SEC:-150}" $_force_flag 2>&1)
         fi
         case "$_out" in
             *"updated peer"*|*"失败"*)
@@ -638,8 +697,8 @@ start() {
         apply_hotspot_rules 1 "$CONF_DNS_V4" "$_block_v6_fwd"
     fi
 
-    # 7. Start DDNS endpoint watcher if any peer uses a domain endpoint
-    if [ "$CONF_HAS_DOMAIN_PEER" = "1" ]; then
+    # 7. Start mobility self-healing & DDNS endpoint watcher when peers exist
+    if [ "${CONF_PEER_COUNT:-0}" -gt 0 ] 2>/dev/null; then
         start_ddns_watch
     fi
 
@@ -827,8 +886,8 @@ IPV6_DEFAULT_ROUTE="false"
 BLOCK_HOTSPOT_IPV6="true"
 ALLOW_INBOUND_PORT="true"
 DDNS_WATCH="true"
-DDNS_INTERVAL="60"
-DDNS_STALE_SEC="180"
+DDNS_INTERVAL="25"
+DDNS_STALE_SEC="150"
 EOF
     chmod 644 "$SETTINGS_FILE" 2>/dev/null
 }

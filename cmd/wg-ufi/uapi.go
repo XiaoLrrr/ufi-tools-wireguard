@@ -406,7 +406,7 @@ func queryUAPIStatus(iface, sockPath string) (*InterfaceStatus, error) {
 	return st, nil
 }
 
-func updatePeerEndpointKernel(iface string, pubKey string, endpoint *net.UDPAddr) error {
+func refreshPeerKernel(iface string, pubKey string, endpoint *net.UDPAddr, keepaliveSec int, rebindPort bool) error {
 	c, err := wgctrl.New()
 	if err != nil {
 		return err
@@ -416,27 +416,42 @@ func updatePeerEndpointKernel(iface string, pubKey string, endpoint *net.UDPAddr
 	if err != nil {
 		return err
 	}
-	return c.ConfigureDevice(iface, wgtypes.Config{
-		Peers: []wgtypes.PeerConfig{
-			{
-				PublicKey:  pub,
-				UpdateOnly: true,
-				Endpoint:   endpoint,
-			},
-		},
-	})
+	pc := wgtypes.PeerConfig{
+		PublicKey:  pub,
+		UpdateOnly: true,
+		Endpoint:   endpoint,
+	}
+	if keepaliveSec > 0 {
+		dur := time.Duration(keepaliveSec) * time.Second
+		pc.PersistentKeepaliveInterval = &dur
+	}
+	wc := wgtypes.Config{
+		Peers: []wgtypes.PeerConfig{pc},
+	}
+	if rebindPort {
+		zero := 0
+		wc.ListenPort = &zero
+	}
+	return c.ConfigureDevice(iface, wc)
 }
 
-func updatePeerEndpointUAPI(sockPath, pubKey string, endpoint *net.UDPAddr) error {
+func refreshPeerUAPI(sockPath, pubKey string, endpoint *net.UDPAddr, keepaliveSec int, rebindPort bool) error {
 	pub, err := wgtypes.ParseKey(pubKey)
 	if err != nil {
 		return err
 	}
 	var b strings.Builder
 	b.WriteString("set=1\n")
+	if rebindPort {
+		b.WriteString("listen_port=0\n")
+	}
 	b.WriteString("public_key=" + hex.EncodeToString(pub[:]) + "\n")
 	b.WriteString("update_only=true\n")
-	b.WriteString("endpoint=" + endpoint.String() + "\n\n")
+	b.WriteString("endpoint=" + endpoint.String() + "\n")
+	if keepaliveSec > 0 {
+		fmt.Fprintf(&b, "persistent_keepalive_interval=%d\n", keepaliveSec)
+	}
+	b.WriteString("\n")
 	_, err = sendUAPI(sockPath, b.String())
 	return err
 }

@@ -5,8 +5,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"net"
-	"net/netip"
 	"os"
 	"runtime"
 	"strings"
@@ -15,7 +13,7 @@ import (
 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 )
 
-const appVersion = "2.0.2"
+const appVersion = "2.0.3"
 
 func writeJSON(v any) {
 	enc := json.NewEncoder(os.Stdout)
@@ -267,7 +265,8 @@ func main() {
 		confPath := fs.String("conf", "", "配置文件路径")
 		uapi := fs.String("uapi", "", "用户态模式 UAPI Socket 路径")
 		fwmark := fs.Int("fwmark", 51820, "默认 FwMark 值（防回环）")
-		staleSec := fs.Int64("stale-sec", 180, "握手超时阈值（秒）")
+		staleSec := fs.Int64("stale-sec", 150, "握手超时阈值（秒）")
+		forceRebind := fs.Bool("force", false, "蜂窝重拨或基站切换IP变更时强制重绑外层UDP端口并刷新Endpoint")
 		_ = fs.Parse(args)
 		if *confPath == "" {
 			fail("必须提供 --conf")
@@ -297,43 +296,40 @@ func main() {
 			curMap[p.PublicKey] = p
 		}
 
+		canRebind := cfg.ListenPort == 0
 		updated := 0
 		for _, pc := range cfg.Peers {
 			if pc.Endpoint == "" {
 				continue
 			}
-			host, _, err := net.SplitHostPort(pc.Endpoint)
-			if err != nil {
-				continue
-			}
-			if _, err := netip.ParseAddr(host); err == nil {
-				continue // Literal IP, no DNS refresh needed
-			}
 			live, ok := curMap[pc.PublicKey]
 			if !ok {
 				continue
 			}
-			if live.LastHandshakeUnix > 0 && live.LastHandshakeAgoS < *staleSec {
-				continue // Healthy handshake
+			isStale := live.LastHandshakeUnix == 0 || live.LastHandshakeAgoS >= *staleSec
+			if !*forceRebind && !isStale {
+				continue // Healthy handshake and no local WAN change
 			}
 			resolved, err := resolveEndpoint(pc.Endpoint, 5*time.Second, effMark)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "ddns: 解析 %s 失败: %v\n", pc.Endpoint, err)
 				continue
 			}
-			if resolved.String() == live.Endpoint {
+			rebind := canRebind && (*forceRebind || isStale)
+			if !rebind && resolved.String() == live.Endpoint {
 				continue
 			}
 			if useUAPI {
-				err = updatePeerEndpointUAPI(*uapi, pc.PublicKey, resolved)
+				err = refreshPeerUAPI(*uapi, pc.PublicKey, resolved, pc.PersistentKeepalive, rebind)
 			} else {
-				err = updatePeerEndpointKernel(*iface, pc.PublicKey, resolved)
+				err = refreshPeerKernel(*iface, pc.PublicKey, resolved, pc.PersistentKeepalive, rebind)
 			}
 			if err != nil {
-				fmt.Fprintf(os.Stderr, "ddns: 更新 Peer Endpoint 失败: %v\n", err)
+				fmt.Fprintf(os.Stderr, "ddns: 刷新 Peer Endpoint 失败: %v\n", err)
 				continue
 			}
-			fmt.Printf("ddns: updated peer %s... endpoint %s -> %s\n", pc.PublicKey[:8], live.Endpoint, resolved.String())
+			fmt.Printf("ddns: updated peer %s... endpoint %s -> %s (rebind=%v, force=%v, ago=%ds)\n",
+				pc.PublicKey[:8], live.Endpoint, resolved.String(), rebind, *forceRebind, live.LastHandshakeAgoS)
 			updated++
 		}
 		if updated == 0 {
