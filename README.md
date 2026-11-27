@@ -29,13 +29,13 @@
    ```text
    https://raw.githubusercontent.com/XiaoLrrr/ufi-tools-wireguard/feat/v2-client-server/plugins.json
    ```
-3. 点击 **加载**（或 **加载 (proxy)**），找到 `WireGuard组网插件.js` 点击 **一键安装** 并提交保存；
+3. 点击 **加载**（或 **加载 (proxy)**），找到 `WireGuard.js` 点击 **一键安装** 并提交保存；
 4. 刷新后展开 **🔐 WireGuard 组网** 面板，直接点击 **🌐 URL 在线安装**（已预填 Release 直链）或上传离线包 `kano_wireguard.zip`。
 
 ### 方式二：手动下载 Release 离线部署（无需设备直连 GitHub）
 
-1. 从 [GitHub Releases](https://github.com/XiaoLrrr/ufi-tools-wireguard/releases/tag/v2.0.0) 下载 `WireGuard组网插件.js` 与 `kano_wireguard.zip`；
-2. 在 UFI-TOOLS 后台进入 **插件功能 → 添加插件**，上传 `WireGuard组网插件.js` 并点击 **提交**；
+1. 从 [GitHub Releases](https://github.com/XiaoLrrr/ufi-tools-wireguard/releases/tag/v2.0.0) 下载 `WireGuard.js`（或本仓库中的 `plugin/WireGuard组网插件.js`）与 `kano_wireguard.zip`；
+2. 在 UFI-TOOLS 后台进入 **插件功能 → 添加插件**，上传 `WireGuard.js` 并点击 **提交**；
 3. 页面刷新后展开 **🔐 WireGuard 组网**，点击 **📦 上传 kano_wireguard.zip 一键部署**，选择本地下载好的 `kano_wireguard.zip` 即可完成安装。
 
 ---
