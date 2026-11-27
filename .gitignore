@@ -1,9 +1,9 @@
 # Build outputs (published via GitHub Releases)
-dist/
+/dist/
 *.exe
 *.zip
-wg-ufi
-wg-ufi-*
+/wg-ufi
+/wg-ufi-*
 
 # IDE & OS
 .vscode/
