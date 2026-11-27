@@ -15,7 +15,7 @@ import (
 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 )
 
-const appVersion = "2.0.1"
+const appVersion = "2.0.2"
 
 func writeJSON(v any) {
 	enc := json.NewEncoder(os.Stdout)

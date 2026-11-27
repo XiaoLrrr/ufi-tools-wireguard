@@ -812,6 +812,45 @@ delete_profile() {
     echo "已删除配置 $_name"
 }
 
+write_default_settings() {
+    cat > "$SETTINGS_FILE" <<'EOF'
+# UFI-TOOLS WireGuard 插件运行设置
+WG_MODE="auto"
+WG_IFACE="wg0"
+DEFAULT_MTU="1280"
+WG_TABLE="51820"
+WG_FWMARK="51820"
+DISABLE_SFP_ON_START="true"
+DISABLE_SNAT="false"
+HOTSPOT_DNS_REDIRECT="true"
+IPV6_DEFAULT_ROUTE="false"
+BLOCK_HOTSPOT_IPV6="true"
+ALLOW_INBOUND_PORT="true"
+DDNS_WATCH="true"
+DDNS_INTERVAL="60"
+DDNS_STALE_SEC="180"
+EOF
+    chmod 644 "$SETTINGS_FILE" 2>/dev/null
+}
+
+reset_defaults() {
+    stop >/dev/null 2>&1
+    rm -f "$AP_ACCESS_FLAG" "$SFP_PREV_FLAG" "$WAN_TABLE_FLAG" "$INBOUND_PORT_FLAG"
+    if [ -f "$BOOT_SH" ]; then
+        sed -i '/kano_wireguard/d' "$BOOT_SH" 2>/dev/null
+    fi
+    if [ -f "$CONF_DIR/wg0.conf" ]; then
+        echo "wg0" > "$ACTIVE_PROFILE_FILE"
+    fi
+    write_default_settings
+    . "$SETTINGS_FILE"
+    if [ -w /proc/net/sfp/enable ]; then
+        echo 1 > /proc/net/sfp/enable 2>/dev/null
+    fi
+    log_msg "已恢复默认设置 (停止隧道、清理规则、关闭自启与热点转发、恢复 SFP=1、重置 settings.conf；保留 wg0.conf)"
+    echo "已恢复默认设置（wg0.conf 节点配置已保留）"
+}
+
 diag() {
     echo "=== 1. 内核与二进制探测 ==="
     uname -a
@@ -881,6 +920,9 @@ case "$1" in
     delete_profile)
         delete_profile "$2"
         ;;
+    reset_defaults)
+        reset_defaults
+        ;;
     get_active_profile)
         get_active_profile
         ;;
@@ -903,7 +945,7 @@ case "$1" in
         run_ddns_watch_loop
         ;;
     *)
-        echo "用法: $0 {start|stop|restart|status_json|probe|genkeypair|validate_conf|enable_ap_access|disable_ap_access|toggle_sfp|list_profiles|switch_profile|delete_profile|ping|diag}"
+        echo "用法: $0 {start|stop|restart|status_json|probe|genkeypair|validate_conf|enable_ap_access|disable_ap_access|toggle_sfp|list_profiles|switch_profile|delete_profile|reset_defaults|ping|diag}"
         exit 1
         ;;
 esac

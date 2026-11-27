@@ -164,8 +164,10 @@
             fi
             mkdir -p "${MOD_DIR}/bin" "${CONF_DIR}" "${MOD_DIR}/flag" "${MOD_DIR}/run"
             if [ -f "$SRC_ROOT/bin/wg-ufi" ]; then
+                rm -f "${MOD_DIR}/bin/wg-ufi"
                 cp -f "$SRC_ROOT/bin/wg-ufi" "${MOD_DIR}/bin/wg-ufi"
             elif [ -f "$SRC_ROOT/wg-ufi" ]; then
+                rm -f "${MOD_DIR}/bin/wg-ufi"
                 cp -f "$SRC_ROOT/wg-ufi" "${MOD_DIR}/bin/wg-ufi"
             fi
             cp -f "$SRC_ROOT/service.sh" "${SVC}"
@@ -309,7 +311,7 @@
                         <input id="wg_zip_file_input" type="file" accept=".zip" style="display:none;" />
                     </div>
                     <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-top:4px;">
-                        <input id="wg_download_url_input" type="text" value="https://github.com/XiaoLrrr/ufi-tools-wireguard/releases/download/v2.0.1/kano_wireguard.zip" placeholder="或填入 kano_wireguard.zip 直链 URL 在线下载安装" style="flex:1 1 240px;padding:6px 8px;font-size:12px;" />
+                        <input id="wg_download_url_input" type="text" value="https://github.com/XiaoLrrr/ufi-tools-wireguard/releases/download/v2.0.2/kano_wireguard.zip" placeholder="或填入 kano_wireguard.zip 直链 URL 在线下载安装" style="flex:1 1 240px;padding:6px 8px;font-size:12px;" />
                         <button id="wg_url_install_btn" class="btn">🌐 URL 在线安装</button>
                     </div>
                 </div>
@@ -333,6 +335,7 @@
                     <button id="wg_btn_export" class="btn">💾 导出配置</button>
                     <button id="wg_btn_settings" class="btn">⚙ 高级设置</button>
                     <button id="wg_btn_diag" class="btn">🩺 网络诊断</button>
+                    <button id="wg_btn_reset_default" class="btn" title="停止隧道、清理路由与防火墙、还原 SFP=1 及默认运行设置（完整保留 wg0.conf）">🔄 恢复默认</button>
                     <button id="wg_btn_upgrade" class="btn" title="上传新版 kano_wireguard.zip 覆盖更新程序（保留现有配置）">⬆ 更新包</button>
                     <button id="wg_btn_uninstall" class="btn" style="background:rgba(239,68,68,0.65);">卸载</button>
                 </div>
@@ -1074,6 +1077,7 @@
                     <label style="display:flex;align-items:center;gap:6px;"><input id="${cid}_nosnat" type="checkbox" ${m.disable_snat === true ? 'checked' : ''} /> 禁用热点转发 SNAT (仅 Site-to-Site 双向路由需要)</label>
                 </div>
                 <div style="display:flex;gap:8px;justify-content:flex-end;">
+                    <button id="${cid}_reset">恢复默认参数</button>
                     <button id="${cid}_save" style="background:var(--dark-btn-color-active);">保存设置</button>
                     <button id="${cid}_close">取消</button>
                 </div>
@@ -1081,6 +1085,19 @@
         `);
         const q = (id) => el.querySelector(`#${cid}_${id}`);
         q('close').onclick = () => close();
+        q('reset').onclick = () => {
+            q('mode').value = 'auto';
+            q('mtu').value = '1280';
+            q('ddns_int').value = '60';
+            q('sfp').checked = true;
+            q('inbound').checked = true;
+            q('ddns').checked = true;
+            q('dnsred').checked = true;
+            q('blockv6').checked = true;
+            q('v6def').checked = false;
+            q('nosnat').checked = false;
+            toast('已还原为默认参数，点击「保存设置」生效', 'green', 2500);
+        };
         q('save').onclick = async () => {
             const mtuVal = Math.max(1200, Math.min(1500, parseInt(q('mtu').value, 10) || 1280));
             const ddnsInt = Math.max(15, Math.min(3600, parseInt(q('ddns_int').value, 10) || 60));
@@ -1144,6 +1161,29 @@
         };
         q('ping').onclick = runPing;
         q('target').addEventListener('keypress', (e) => { if (e.key === 'Enter') runPing(); });
+    };
+
+    // ===== 恢复默认设置（保留 wg0.conf）=====
+    $('#wg_btn_reset_default').onclick = async () => {
+        if (!(await requireRoot())) return;
+        const ok = window.confirm(
+            '确定恢复 WireGuard 默认设置吗？\n\n' +
+            '• 停止当前隧道并清理策略路由与防火墙规则\n' +
+            '• 关闭开机自启与热点转发，恢复系统硬件转发 (SFP=1)\n' +
+            '• 重置「高级设置」所有参数为默认值\n' +
+            '• 现有的 wg0.conf（及所有配置档案）将完整保留'
+        );
+        if (!ok) return;
+        toast('正在恢复默认设置（保留 wg0.conf）...', '', 4000);
+        const res = await runShellWithRoot(`${SVC} reset_defaults`, 20000);
+        if (res.success) {
+            toast(esc(res.content || '已恢复默认设置，wg0.conf 已保留'), 'green', 4500);
+        } else {
+            toast(`恢复默认失败：${esc(res.content || '请查看运行日志')}`, 'red', 6000);
+        }
+        await loadProfiles();
+        await Promise.all([loadActiveConf(), refreshStatus()]);
+        await loadLog(true);
     };
 
     // ===== 卸载（3次确认）=====
