@@ -1,93 +1,72 @@
-# UFI-TOOLS WireGuard 组网插件（ZTE U30 Air / F50 · OpenWrt 客户端深度适配）
+# UFI-TOOLS WireGuard 组网插件（v2 · 客户端 + 服务端双模版）
 
-面向 **中兴 U30 Air / F50** 等展锐 T760（`ums9620` / `arm64-v8a` / Android 13）随身 WiFi 的 **[kanoqwq/UFI-TOOLS](https://github.com/kanoqwq/UFI-TOOLS) v4.1.x** 原生 WireGuard 客户端插件，重点针对**搭配 OpenWrt WireGuard 服务端**的使用场景深度优化。
+面向 **中兴 U30 Air / F50 等展锐平台随身 WiFi**（运行 [`kanoqwq/UFI-TOOLS`](https://github.com/kanoqwq/UFI-TOOLS) v4.1.x 完整版，已开启「高级功能」）设计的原生 WireGuard 组网插件。
 
----
+> 当前分支 `feat/v2-client-server` 在原 `main` 基础上重构并新增了**服务端模式（含 IPv4/IPv6 入站自动放行与对端配置成对生成向导）**、**多配置档案管理**、**本地上传离线包一键部署/更新**、**展开/可见性感知防重入轮询**以及 **Android DNS 兜底解析**。
 
 ## 核心特性
 
-- **原生内核态 WireGuard 优先 + 用户态自动回退**：
-  - 实测 ZTE U30 Air（`Linux 5.4.254`）原生内置 `CONFIG_WIREGUARD=y`（`1.0.0`），但系统无 `wg` 且自带 `iproute2-ss171113` 不支持 `type wireguard`。
-  - 本项目交叉编译零依赖静态 `linux/arm64` 二进制 **`wg-ufi`**，直接通过 **Linux RTNL Netlink** 创建/管理内核 `wg0` 接口并用 **`wgctrl` Generic Netlink** 下发密钥与 Peer，零用户态拷贝、低功耗满速转发；若遇未编译内核模块的机型则自动回退内置 `wireguard-go`（自定义 `/data/kano_wireguard/run/wg0.sock`，避开 Android 无 `/var/run` 的坑）。
-- **Android 无 `/etc/resolv.conf` 原生 DDNS 解析与防回环**：
-  - `wg-ufi` 内置 Android DNS 发现与 `SO_MARK = 0xca6c` 标记查询，支持 **IPv4 / 纯 IPv6 AAAA / 双栈 DDNS**，即使在全局 `0.0.0.0/0` 模式下也能穿透隧道直连蜂窝 `sipa_eth0` 重解析 OpenWrt 变动后的公网 IP/IPv6，**无需 `mount --bind /system/etc`**。
-- **针对 U30 Air 实机网络栈深度排坑**：
-  - 自动适配蜂窝 WAN 表（`sipa_eth0` / `table 1013`）与热点桥口（`br0` / `192.168.0.0/24`），策略路由优先级 `100 ~ 5250` 位于系统规则之前，防回环、不掉 `192.168.0.1:2333` 管理页。
-  - 启动时自动确保展锐硬件转发 `/proc/net/sfp/enable = 0`，避免流量绕过 Netfilter/WireGuard。
-  - 针对 U30 Air 内核未开启 `CONFIG_IP6_NF_NAT` 的实测特性，热点转发对 IPv4 自动启用 `MASQUERADE` + 双向 **TCP MSS Clamping**，同时避免对 IPv6 误加 NAT 规则导致报错；**外层使用公网 IPv6 连接 OpenWrt 完全原生支持**。
-- **一键切换「仅内网分流」↔「全局出口」**：
-  - 无需反复修改 `.conf`，在 UFI-TOOLS 面板顶部直接切换 `跟随配置 / 仅内网分流 / 全局 IPv4 出口`、热点 SNAT、DDNS 断联保活与 Endpoint IPv6 偏好。
-- **双渠道免网盘安装**：
-  - 支持直接从本仓库 **GitHub Releases 一键在线安装**（内置 GitHub 镜像加速切换），也支持在浏览器中**直接上传本地离线包 `kano_wireguard.zip`**。
+- **内核态优先 + 用户态无缝回退**：单一零依赖静态 `linux/arm64` 二进制 `wg-ufi`（集成 Linux Netlink 驱动管理 + `wireguard-go` 用户态 TUN 守护 + Curve25519 密钥生成 + INI 语法校验）。在 ZTE U30 Air（`5.4.254-android12-9 aarch64`）上实测原生命中 `/sys/module/wireguard`（`CONFIG_WIREGUARD=y`），实现**零拷贝高速内核态转发**；在不带内核模块的机型上自动回退用户态。
+- **深度适配 U30 Air Android 策略路由**：
+  - 自动探测蜂窝 WAN 路由表（`sipa_eth0`）与 LAN 桥接接口（`br0` / `192.168.0.0/24`）；
+  - `FwMark (51820)` 引导外层加密 UDP 走真实蜂窝路由表，支持 `AllowedIPs = 0.0.0.0/0` 全局出口模式，且高优先级放行本机 LAN 网段（`priority 1042`），**永不锁死 `192.168.0.1:2333` 管理后台**；
+  - 独立策略优先级（`105 / 1042 / 1046 / 5242 / 5252`）与独立防火墙链（`WG_HOTSPOT / WG_NAT / WG_MSS / WG_DNS / WG_INPUT`），与 Tailscale、EasyTier、OpenWrt 虚拟机共存，停止时 100% 原子清理。
+- **展锐硬件转发（SFP）与热点共享**：自动/手动控制 `/proc/net/sfp/enable`，开启热点转发时自动配置 `ip_forward`、`MASQUERADE`（支持关闭 SNAT 以适配 Site-to-Site）与 `TCPMSS --clamp-mss-to-pmtu`。
+- **客户端 + 服务端全场景**：
+  - 支持导入标准 `.conf`、多配置档案（`wg0` 及自定义配置）切换、客户端分流/全局/服务端快捷模板；
+  - 内置 **🔑 密钥与配对向导**：一键生成本地与对端密钥对及 PSK，服务端模式可直接导出对端手机/电脑可用的 `.conf`；
+  - 支持域名 Endpoint 失联自动重解析（DDNS 保活守护）与内置 Ping / 路由表诊断工具。
+- **轻量安全轮询**：采用串行防重入 `setTimeout`（3 秒间隔），面板折叠或浏览器切后台自动暂停轮询，避免对 UFI-TOOLS `:2333` 造成连接堆积。
 
 ---
 
-## 快速安装指南
+## 快速安装
 
-1. 确认 U30 Air 已安装 **UFI-TOOLS v4.1.x 完整版**，并已在后台开启 **「高级功能」**（Root Shell）。
-2. 从 [Releases](https://github.com/XiaoLrrr/ufi-tools-wireguard/releases/latest) 下载前端单文件插件 **`WireGuard组网插件.js`**（如需离线安装，同时下载 **`kano_wireguard.zip`**）。
-3. 打开 `http://192.168.0.1:2333/` -> **插件功能** -> 导入 `WireGuard组网插件.js` 并保存刷新页面。
-4. 展开 **「WireGuard 组网 (OpenWrt 客户端)」** 面板，选择：
-   - **🚀 在线一键安装**（如直连 GitHub 较慢，先点「切换 GitHub 镜像加速」），或
-   - **📦 上传离线包 `kano_wireguard.zip` 部署**。
+### 方式一：通过 UFI-TOOLS「自定义插件源」一键导入（推荐）
 
----
+1. 在 UFI-TOOLS 后台打开 **插件功能 → 插件商店**；
+2. 在「自定义插件源地址」中填入：
+   ```text
+   https://raw.githubusercontent.com/XiaoLrrr/ufi-tools-wireguard/feat/v2-client-server/plugins.json
+   ```
+3. 点击 **加载**（或 **加载 (proxy)**），找到 `WireGuard组网插件.js` 点击 **一键安装** 并提交保存；
+4. 刷新后展开 **🔐 WireGuard 组网** 面板，直接点击 **🌐 URL 在线安装**（已预填 Release 直链）或上传离线包 `kano_wireguard.zip`。
 
-## 搭配 OpenWrt WireGuard 配置要点
+### 方式二：手动下载 Release 离线部署（无需设备直连 GitHub）
 
-### 1. OpenWrt 服务端（LuCI -> 网络 -> 接口 -> WireGuard）
-- 在 U30 Air 插件面板点击 **「生成密钥」**，将生成的 **本机公钥**（及可选 `PresharedKey`）填入 OpenWrt 对应 Peer：
-  - **常规模式（默认开启 U30 Air 热点 SNAT，无需改 OpenWrt 路由）**：OpenWrt Peer 的 `Allowed IPs` 填 U30 Air 的隧道 IP，例如 `10.66.0.2/32`。
-  - **双向站点互通模式（关闭 U30 Air 热点 SNAT）**：OpenWrt Peer 的 `Allowed IPs` 填 `10.66.0.2/32, 192.168.0.0/24` 并勾选 `路由允许的 IP (Route Allowed IPs)`，即可从家里 OpenWrt 内网直接访问 U30 Air 热点下的设备。
-- 防火墙：确保 OpenWrt WAN 放行 WireGuard UDP 端口（如 `51820`），且 WireGuard 接口加入 `lan` 或配置了 `wg <-> lan / wan` 转发与伪装（Masquerading）。
-
-### 2. U30 Air 客户端配置（`wg0.conf`）
-可直接粘贴 OpenWrt LuCI 导出的 `.conf`，也可套用内置模板：
-
-```ini
-[Interface]
-PrivateKey = <U30 Air 客户端私钥>
-Address = 10.66.0.2/24
-MTU = 1420
-
-[Peer]
-PublicKey = <OpenWrt 服务端公钥>
-# PresharedKey = <可选预共享密钥>
-Endpoint = your-openwrt-ddns.example.com:51820
-# 仅访问 OpenWrt 内网填子网；如需支持随时切全局出口可填 0.0.0.0/0 再在面板选「仅内网分流」
-AllowedIPs = 10.66.0.0/24, 192.168.1.0/24
-PersistentKeepalive = 25
-```
-
-> **提示**：蜂窝侧 IPv4 通常在运营商 CGNAT 下，建议务必保留 `PersistentKeepalive = 25`；若 OpenWrt 端是动态公网 IP/IPv6，请开启面板上的 **DDNS 保活**。
+1. 从 [GitHub Releases](https://github.com/XiaoLrrr/ufi-tools-wireguard/releases/tag/v2.0.0) 下载 `WireGuard组网插件.js` 与 `kano_wireguard.zip`；
+2. 在 UFI-TOOLS 后台进入 **插件功能 → 添加插件**，上传 `WireGuard组网插件.js` 并点击 **提交**；
+3. 页面刷新后展开 **🔐 WireGuard 组网**，点击 **📦 上传 kano_wireguard.zip 一键部署**，选择本地下载好的 `kano_wireguard.zip` 即可完成安装。
 
 ---
 
-## 从源码构建
+## 本地构建与打包
 
-本地需要 Go 1.24+：
+需要 Go 1.24+ 与 Node.js（仅用于 JS 语法检查）：
 
 ```powershell
-.\scripts\build.ps1
+.\scripts\build.ps1 -Version 2.0.0
 ```
 
-产物将输出至 `dist/`：
-- `dist/kano_wireguard.zip`（设备端离线安装包，含静态 `linux/arm64` `bin/wg-ufi`、`service.sh`、`settings.conf`、`conf/wg0.conf.example`）
-- `dist/WireGuard组网插件.js`（UFI-TOOLS 前端单文件插件）
-- `dist/SHA256SUMS.txt`
+产物输出在 `dist/` 目录：`kano_wireguard.zip`、`WireGuard组网插件.js`、`SHA256SUMS.txt`。
 
 ---
 
-## 目录结构
+## 项目结构
 
 ```text
-├── cmd/wg-ufi/          # Go 静态二进制源码 (Netlink + wgctrl + wireguard-go 回退 + Android DDNS 解析)
+ufi-tools-wireguard/
+├── cmd/wg-ufi/                 # Go 源码（内核 Netlink + wireguard-go + CLI）
 ├── device/
-│   ├── service.sh       # Android mksh 兼容服务脚本 (策略路由 / SFP / 热点转发 / MSS / DDNS 守护)
-│   ├── settings.conf    # 默认运行时策略配置
-│   └── wg0.conf.example # OpenWrt 客户端配置示例
+│   ├── service.sh              # Android mksh (POSIX) 生命周期/路由/防火墙主控脚本
+│   ├── settings.conf           # 默认高级运行设置
+│   └── wg0.conf.example        # 默认配置模板
 ├── plugin/
-│   └── WireGuard组网插件.js  # UFI-TOOLS v4.1.x 单文件前端插件
-├── scripts/build.ps1    # Windows 一键测试、交叉编译与打包脚本
-└── docs/architecture.md # 完整架构设计与实机探查记录
+│   └── WireGuard组网插件.js     # UFI-TOOLS 单文件前端插件
+├── scripts/
+│   └── build.ps1               # Windows 交叉编译与 POSIX Zip 打包脚本
+├── docs/
+│   └── architecture.md         # 完整架构设计文档
+├── plugins.json                # UFI-TOOLS 自定义插件源清单（规范 v4.1.x）
+└── .github/workflows/release.yml
 ```

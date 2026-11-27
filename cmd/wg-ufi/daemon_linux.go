@@ -9,89 +9,52 @@ import (
 	"os/signal"
 	"path/filepath"
 	"syscall"
-	"unsafe"
 
 	"golang.zx2c4.com/wireguard/conn"
 	"golang.zx2c4.com/wireguard/device"
 	"golang.zx2c4.com/wireguard/tun"
 )
 
-func openAndroidTUN(iface string, mtu int) (tun.Device, error) {
-	tdev, err := tun.CreateTUN(iface, mtu)
-	if err == nil {
-		return tdev, nil
+func runUserspaceDaemon(iface, uapiPath string, mtu int, logLevel int) error {
+	// Ensure /dev/net/tun exists on Android devices that only expose /dev/tun
+	if _, err := os.Stat("/dev/net/tun"); err != nil {
+		if _, err2 := os.Stat("/dev/tun"); err2 == nil {
+			_ = os.MkdirAll("/dev/net", 0o755)
+			_ = os.Symlink("/dev/tun", "/dev/net/tun")
+		}
 	}
 
-	// Fallback for Android devices that expose /dev/tun without /dev/net/tun
-	const (
-		iffTun   = 0x0001
-		iffNoPi  = 0x1000
-		tunSetIf = 0x400454ca
-	)
-	f, openErr := os.OpenFile("/dev/tun", os.O_RDWR, 0)
-	if openErr != nil {
-		return nil, fmt.Errorf("CreateTUN failed (%v) and /dev/tun fallback failed (%v)", err, openErr)
-	}
-	var ifr [40]byte
-	copy(ifr[:16], iface)
-	*(*uint16)(unsafe.Pointer(&ifr[16])) = iffTun | iffNoPi
-	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, f.Fd(), uintptr(tunSetIf), uintptr(unsafe.Pointer(&ifr[0]))); errno != 0 {
-		_ = f.Close()
-		return nil, fmt.Errorf("TUNSETIFF on /dev/tun failed: %w", errno)
-	}
-	if err := syscall.SetNonblock(int(f.Fd()), true); err != nil {
-		_ = f.Close()
-		return nil, err
-	}
-	return tun.CreateTUNFromFile(f, mtu)
-}
-
-func runUserspaceDaemon(iface string, uapiPath string, mtu int, verbose bool) error {
 	if mtu <= 0 {
-		mtu = 1420
+		mtu = device.DefaultMTU
 	}
-	if uapiPath == "" {
-		return fmt.Errorf("--uapi socket path is required for userspace daemon")
-	}
-
-	tdev, err := openAndroidTUN(iface, mtu)
+	tdev, err := tun.CreateTUN(iface, mtu)
 	if err != nil {
-		return err
+		return fmt.Errorf("创建 TUN 接口 %s 失败: %w", iface, err)
 	}
-
 	realName, err := tdev.Name()
 	if err == nil && realName != "" {
 		iface = realName
 	}
 
-	logLevel := device.LogLevelError
-	if verbose {
-		logLevel = device.LogLevelVerbose
-	}
 	logger := device.NewLogger(logLevel, fmt.Sprintf("(%s) ", iface))
-
 	dev := device.NewDevice(tdev, conn.NewDefaultBind(), logger)
 
 	if err := os.MkdirAll(filepath.Dir(uapiPath), 0o755); err != nil {
 		dev.Close()
-		return fmt.Errorf("mkdir uapi dir: %w", err)
+		return fmt.Errorf("创建 UAPI 目录失败: %w", err)
 	}
 	_ = os.Remove(uapiPath)
-
-	unixListener, err := net.Listen("unix", uapiPath)
+	ln, err := net.Listen("unix", uapiPath)
 	if err != nil {
 		dev.Close()
-		return fmt.Errorf("listen uapi unix socket %s: %w", uapiPath, err)
+		return fmt.Errorf("监听 UAPI Socket (%s) 失败: %w", uapiPath, err)
 	}
 	_ = os.Chmod(uapiPath, 0o600)
 
 	errs := make(chan error, 1)
-	term := make(chan os.Signal, 1)
-	signal.Notify(term, syscall.SIGTERM, syscall.SIGINT)
-
 	go func() {
 		for {
-			c, err := unixListener.Accept()
+			c, err := ln.Accept()
 			if err != nil {
 				errs <- err
 				return
@@ -100,7 +63,10 @@ func runUserspaceDaemon(iface string, uapiPath string, mtu int, verbose bool) er
 		}
 	}()
 
-	logger.Verbosef("userspace wireguard daemon started: iface=%s uapi=%s mtu=%d", iface, uapiPath, mtu)
+	logger.Verbosef("wg-ufi userspace daemon started: iface=%s uapi=%s mtu=%d", iface, uapiPath, mtu)
+
+	term := make(chan os.Signal, 1)
+	signal.Notify(term, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
 
 	select {
 	case <-term:
@@ -108,8 +74,8 @@ func runUserspaceDaemon(iface string, uapiPath string, mtu int, verbose bool) er
 	case <-dev.Wait():
 	}
 
-	_ = unixListener.Close()
-	dev.Close()
+	_ = ln.Close()
 	_ = os.Remove(uapiPath)
+	dev.Close()
 	return nil
 }

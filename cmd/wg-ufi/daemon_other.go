@@ -4,6 +4,6 @@ package main
 
 import "fmt"
 
-func runUserspaceDaemon(_ string, _ string, _ int, _ bool) error {
-	return fmt.Errorf("userspace daemon is only supported on Linux")
+func runUserspaceDaemon(iface, uapiPath string, mtu int, logLevel int) error {
+	return fmt.Errorf("userspace daemon 仅支持 Linux")
 }

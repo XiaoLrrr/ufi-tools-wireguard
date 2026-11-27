@@ -9,195 +9,426 @@ import (
 	"strings"
 	"time"
 
+	"golang.zx2c4.com/wireguard/wgctrl"
 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 )
 
-// uapiGetDevice queries a WireGuard userspace daemon over an arbitrary Unix socket path.
-func uapiGetDevice(sockPath string, iface string) (*wgtypes.Device, error) {
-	conn, err := net.DialTimeout("unix", sockPath, 3*time.Second)
+type PeerStatus struct {
+	PublicKey         string   `json:"public_key"`
+	HasPresharedKey   bool     `json:"has_preshared_key"`
+	Endpoint          string   `json:"endpoint"`
+	AllowedIPs        []string `json:"allowed_ips"`
+	LastHandshakeUnix int64    `json:"last_handshake_unix"`
+	LastHandshakeAgoS int64    `json:"last_handshake_ago_s"`
+	RxBytes           int64    `json:"rx_bytes"`
+	TxBytes           int64    `json:"tx_bytes"`
+	KeepaliveS        int      `json:"keepalive_s"`
+	Online            bool     `json:"online"`
+}
+
+type InterfaceStatus struct {
+	Running      bool         `json:"running"`
+	Mode         string       `json:"mode"`
+	Iface        string       `json:"iface"`
+	PublicKey    string       `json:"public_key,omitempty"`
+	ListenPort   int          `json:"listen_port"`
+	FwMark       int          `json:"fwmark"`
+	MTU          int          `json:"mtu"`
+	Addresses    []string     `json:"addresses"`
+	TotalRxBytes int64        `json:"total_rx_bytes"`
+	TotalTxBytes int64        `json:"total_tx_bytes"`
+	OnlinePeers  int          `json:"online_peers"`
+	TotalPeers   int          `json:"total_peers"`
+	Peers        []PeerStatus `json:"peers"`
+	Error        string       `json:"error,omitempty"`
+}
+
+func buildPeerConfigs(cfg *WGConfig, dnsTimeout time.Duration) ([]wgtypes.PeerConfig, error) {
+	var peers []wgtypes.PeerConfig
+	for _, p := range cfg.Peers {
+		pub, err := wgtypes.ParseKey(p.PublicKey)
+		if err != nil {
+			return nil, err
+		}
+		pc := wgtypes.PeerConfig{
+			PublicKey:         pub,
+			ReplaceAllowedIPs: true,
+		}
+		if p.PresharedKey != "" {
+			psk, err := wgtypes.ParseKey(p.PresharedKey)
+			if err != nil {
+				return nil, err
+			}
+			pc.PresharedKey = &psk
+		}
+		if p.Endpoint != "" {
+			udpAddr, err := resolveEndpoint(p.Endpoint, dnsTimeout)
+			if err != nil {
+				return nil, err
+			}
+			pc.Endpoint = udpAddr
+		}
+		for _, cidr := range p.AllowedIPs {
+			_, ipNet, err := net.ParseCIDR(cidr)
+			if err != nil {
+				return nil, err
+			}
+			pc.AllowedIPs = append(pc.AllowedIPs, *ipNet)
+		}
+		if p.PersistentKeepalive > 0 {
+			dur := time.Duration(p.PersistentKeepalive) * time.Second
+			pc.PersistentKeepaliveInterval = &dur
+		}
+		peers = append(peers, pc)
+	}
+	return peers, nil
+}
+
+func applyKernelConfig(iface string, cfg *WGConfig, defaultFwMark int) error {
+	c, err := wgctrl.New()
 	if err != nil {
-		return nil, err
+		return fmt.Errorf("打开 WireGuard Netlink 客户端失败: %w", err)
 	}
-	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	defer c.Close()
 
-	if _, err := conn.Write([]byte("get=1\n\n")); err != nil {
-		return nil, err
+	priv, err := wgtypes.ParseKey(cfg.PrivateKey)
+	if err != nil {
+		return err
 	}
-	return parseUAPIGetResponse(bufio.NewScanner(conn), iface)
+	peers, err := buildPeerConfigs(cfg, 6*time.Second)
+	if err != nil {
+		return err
+	}
+
+	wc := wgtypes.Config{
+		PrivateKey:   &priv,
+		ReplacePeers: true,
+		Peers:        peers,
+	}
+	if cfg.ListenPort > 0 {
+		lp := cfg.ListenPort
+		wc.ListenPort = &lp
+	}
+	if !cfg.FwMarkOff {
+		fm := defaultFwMark
+		if cfg.FwMark != nil {
+			fm = int(*cfg.FwMark)
+		}
+		wc.FirewallMark = &fm
+	}
+	return c.ConfigureDevice(iface, wc)
 }
 
-func parseUAPIGetResponse(sc *bufio.Scanner, iface string) (*wgtypes.Device, error) {
-	dev := &wgtypes.Device{
-		Name:  iface,
-		Type:  wgtypes.Userspace,
-		Peers: []wgtypes.Peer{},
+func formatUAPISet(cfg *WGConfig, peers []wgtypes.PeerConfig, defaultFwMark int) (string, error) {
+	priv, err := wgtypes.ParseKey(cfg.PrivateKey)
+	if err != nil {
+		return "", err
 	}
-	var cur *wgtypes.Peer
-	var hsSec int64
-	var hsNsec int64
-
-	flushHandshake := func() {
-		if cur != nil && (hsSec > 0 || hsNsec > 0) {
-			cur.LastHandshakeTime = time.Unix(hsSec, hsNsec)
-		}
-		hsSec, hsNsec = 0, 0
-	}
-
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" {
-			break
-		}
-		eq := strings.IndexByte(line, '=')
-		if eq <= 0 {
-			continue
-		}
-		k := line[:eq]
-		v := line[eq+1:]
-
-		switch k {
-		case "errno":
-			if v != "0" {
-				return nil, fmt.Errorf("uapi get returned errno=%s", v)
-			}
-		case "private_key":
-			if b, err := hex.DecodeString(v); err == nil && len(b) == wgtypes.KeyLen {
-				var key wgtypes.Key
-				copy(key[:], b)
-				dev.PrivateKey = key
-				dev.PublicKey = key.PublicKey()
-			}
-		case "listen_port":
-			dev.ListenPort, _ = strconv.Atoi(v)
-		case "fwmark":
-			dev.FirewallMark, _ = strconv.Atoi(v)
-		case "public_key":
-			flushHandshake()
-			var key wgtypes.Key
-			if b, err := hex.DecodeString(v); err == nil && len(b) == wgtypes.KeyLen {
-				copy(key[:], b)
-			}
-			dev.Peers = append(dev.Peers, wgtypes.Peer{PublicKey: key})
-			cur = &dev.Peers[len(dev.Peers)-1]
-		case "preshared_key":
-			if cur != nil {
-				if b, err := hex.DecodeString(v); err == nil && len(b) == wgtypes.KeyLen {
-					copy(cur.PresharedKey[:], b)
-				}
-			}
-		case "endpoint":
-			if cur != nil {
-				if ua, err := net.ResolveUDPAddr("udp", v); err == nil {
-					cur.Endpoint = ua
-				}
-			}
-		case "allowed_ip":
-			if cur != nil {
-				if _, ipNet, err := net.ParseCIDR(v); err == nil {
-					cur.AllowedIPs = append(cur.AllowedIPs, *ipNet)
-				}
-			}
-		case "last_handshake_time_sec":
-			hsSec, _ = strconv.ParseInt(v, 10, 64)
-		case "last_handshake_time_nsec":
-			hsNsec, _ = strconv.ParseInt(v, 10, 64)
-		case "rx_bytes":
-			if cur != nil {
-				cur.ReceiveBytes, _ = strconv.ParseInt(v, 10, 64)
-			}
-		case "tx_bytes":
-			if cur != nil {
-				cur.TransmitBytes, _ = strconv.ParseInt(v, 10, 64)
-			}
-		case "persistent_keepalive_interval":
-			if cur != nil {
-				sec, _ := strconv.Atoi(v)
-				cur.PersistentKeepaliveInterval = time.Duration(sec) * time.Second
-			}
-		}
-	}
-	flushHandshake()
-	if err := sc.Err(); err != nil {
-		return nil, err
-	}
-	return dev, nil
-}
-
-func buildUAPISetRequest(cfg wgtypes.Config) string {
 	var b strings.Builder
 	b.WriteString("set=1\n")
-	if cfg.PrivateKey != nil {
-		fmt.Fprintf(&b, "private_key=%s\n", hex.EncodeToString(cfg.PrivateKey[:]))
+	b.WriteString("private_key=" + hex.EncodeToString(priv[:]) + "\n")
+	if cfg.ListenPort > 0 {
+		fmt.Fprintf(&b, "listen_port=%d\n", cfg.ListenPort)
 	}
-	if cfg.ListenPort != nil {
-		fmt.Fprintf(&b, "listen_port=%d\n", *cfg.ListenPort)
-	}
-	if cfg.FirewallMark != nil {
-		fmt.Fprintf(&b, "fwmark=%d\n", *cfg.FirewallMark)
-	}
-	if cfg.ReplacePeers {
-		b.WriteString("replace_peers=true\n")
-	}
-	for _, p := range cfg.Peers {
-		fmt.Fprintf(&b, "public_key=%s\n", hex.EncodeToString(p.PublicKey[:]))
-		if p.Remove {
-			b.WriteString("remove=true\n")
-			continue
+	if cfg.FwMarkOff {
+		b.WriteString("fwmark=0\n")
+	} else {
+		fm := defaultFwMark
+		if cfg.FwMark != nil {
+			fm = int(*cfg.FwMark)
 		}
-		if p.UpdateOnly {
-			b.WriteString("update_only=true\n")
-		}
+		fmt.Fprintf(&b, "fwmark=%d\n", fm)
+	}
+	b.WriteString("replace_peers=true\n")
+
+	for _, p := range peers {
+		b.WriteString("public_key=" + hex.EncodeToString(p.PublicKey[:]) + "\n")
 		if p.PresharedKey != nil {
-			fmt.Fprintf(&b, "preshared_key=%s\n", hex.EncodeToString(p.PresharedKey[:]))
+			b.WriteString("preshared_key=" + hex.EncodeToString(p.PresharedKey[:]) + "\n")
 		}
 		if p.Endpoint != nil {
-			fmt.Fprintf(&b, "endpoint=%s\n", p.Endpoint.String())
+			b.WriteString("endpoint=" + p.Endpoint.String() + "\n")
 		}
 		if p.PersistentKeepaliveInterval != nil {
 			fmt.Fprintf(&b, "persistent_keepalive_interval=%d\n", int(p.PersistentKeepaliveInterval.Seconds()))
 		}
-		if p.ReplaceAllowedIPs {
-			b.WriteString("replace_allowed_ips=true\n")
-		}
+		b.WriteString("replace_allowed_ips=true\n")
 		for _, ipNet := range p.AllowedIPs {
-			fmt.Fprintf(&b, "allowed_ip=%s\n", ipNet.String())
+			b.WriteString("allowed_ip=" + ipNet.String() + "\n")
 		}
 	}
 	b.WriteString("\n")
-	return b.String()
+	return b.String(), nil
 }
 
-// uapiConfigureDevice configures a userspace WireGuard daemon over an arbitrary Unix socket path.
-func uapiConfigureDevice(sockPath string, cfg wgtypes.Config) error {
+func sendUAPI(sockPath, payload string) (string, error) {
 	conn, err := net.DialTimeout("unix", sockPath, 3*time.Second)
 	if err != nil {
-		return err
+		return "", fmt.Errorf("连接 UAPI Socket (%s) 失败: %w", sockPath, err)
 	}
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
 
-	req := buildUAPISetRequest(cfg)
-	if _, err := conn.Write([]byte(req)); err != nil {
-		return err
+	if _, err := conn.Write([]byte(payload)); err != nil {
+		return "", err
 	}
-
+	var out strings.Builder
 	sc := bufio.NewScanner(conn)
+	buf := make([]byte, 0, 64*1024)
+	sc.Buffer(buf, 1024*1024)
 	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
+		line := sc.Text()
 		if line == "" {
 			break
 		}
+		out.WriteString(line)
+		out.WriteByte('\n')
+	}
+	if err := sc.Err(); err != nil {
+		return "", err
+	}
+	resp := out.String()
+	for _, line := range strings.Split(resp, "\n") {
 		if strings.HasPrefix(line, "errno=") {
 			code := strings.TrimPrefix(line, "errno=")
 			if code != "0" {
-				return fmt.Errorf("uapi set returned errno=%s", code)
+				return resp, fmt.Errorf("UAPI 返回错误 errno=%s", code)
 			}
-			return nil
 		}
 	}
-	if err := sc.Err(); err != nil {
+	return resp, nil
+}
+
+func applyUAPIConfig(sockPath string, cfg *WGConfig, defaultFwMark int) error {
+	peers, err := buildPeerConfigs(cfg, 6*time.Second)
+	if err != nil {
 		return err
 	}
-	return nil
+	payload, err := formatUAPISet(cfg, peers, defaultFwMark)
+	if err != nil {
+		return err
+	}
+	_, err = sendUAPI(sockPath, payload)
+	return err
+}
+
+func hexToWGKeyBase64(h string) string {
+	b, err := hex.DecodeString(strings.TrimSpace(h))
+	if err != nil || len(b) != wgtypes.KeyLen {
+		return h
+	}
+	k, err := wgtypes.NewKey(b)
+	if err != nil {
+		return h
+	}
+	return k.String()
+}
+
+func fillInterfaceNetInfo(st *InterfaceStatus) {
+	ifi, err := net.InterfaceByName(st.Iface)
+	if err != nil {
+		return
+	}
+	st.MTU = ifi.MTU
+	if addrs, err := ifi.Addrs(); err == nil {
+		for _, a := range addrs {
+			st.Addresses = append(st.Addresses, a.String())
+		}
+	}
+}
+
+func queryKernelStatus(iface string) (*InterfaceStatus, error) {
+	c, err := wgctrl.New()
+	if err != nil {
+		return nil, err
+	}
+	defer c.Close()
+
+	dev, err := c.Device(iface)
+	if err != nil {
+		return nil, err
+	}
+
+	now := time.Now().Unix()
+	st := &InterfaceStatus{
+		Running:    true,
+		Mode:       "kernel",
+		Iface:      iface,
+		PublicKey:  dev.PublicKey.String(),
+		ListenPort: dev.ListenPort,
+		FwMark:     dev.FirewallMark,
+		Addresses:  []string{},
+		Peers:      []PeerStatus{},
+	}
+	fillInterfaceNetInfo(st)
+
+	var zeroKey wgtypes.Key
+	for _, p := range dev.Peers {
+		ps := PeerStatus{
+			PublicKey:       p.PublicKey.String(),
+			HasPresharedKey: p.PresharedKey != zeroKey,
+			AllowedIPs:      []string{},
+			RxBytes:         p.ReceiveBytes,
+			TxBytes:         p.TransmitBytes,
+			KeepaliveS:      int(p.PersistentKeepaliveInterval.Seconds()),
+		}
+		if p.Endpoint != nil {
+			ps.Endpoint = p.Endpoint.String()
+		}
+		for _, ipNet := range p.AllowedIPs {
+			ps.AllowedIPs = append(ps.AllowedIPs, ipNet.String())
+		}
+		if !p.LastHandshakeTime.IsZero() && p.LastHandshakeTime.Unix() > 0 {
+			ps.LastHandshakeUnix = p.LastHandshakeTime.Unix()
+			ago := now - ps.LastHandshakeUnix
+			if ago < 0 {
+				ago = 0
+			}
+			ps.LastHandshakeAgoS = ago
+			ps.Online = ago <= 180
+		}
+		st.TotalRxBytes += ps.RxBytes
+		st.TotalTxBytes += ps.TxBytes
+		if ps.Online {
+			st.OnlinePeers++
+		}
+		st.Peers = append(st.Peers, ps)
+	}
+	st.TotalPeers = len(st.Peers)
+	return st, nil
+}
+
+func queryUAPIStatus(iface, sockPath string) (*InterfaceStatus, error) {
+	raw, err := sendUAPI(sockPath, "get=1\n\n")
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now().Unix()
+	st := &InterfaceStatus{
+		Running:   true,
+		Mode:      "userspace",
+		Iface:     iface,
+		Addresses: []string{},
+		Peers:     []PeerStatus{},
+	}
+	fillInterfaceNetInfo(st)
+
+	var cur *PeerStatus
+	flush := func() {
+		if cur == nil {
+			return
+		}
+		if cur.LastHandshakeUnix > 0 {
+			ago := now - cur.LastHandshakeUnix
+			if ago < 0 {
+				ago = 0
+			}
+			cur.LastHandshakeAgoS = ago
+			cur.Online = ago <= 180
+		}
+		st.TotalRxBytes += cur.RxBytes
+		st.TotalTxBytes += cur.TxBytes
+		if cur.Online {
+			st.OnlinePeers++
+		}
+		st.Peers = append(st.Peers, *cur)
+		cur = nil
+	}
+
+	zeroHex := strings.Repeat("00", wgtypes.KeyLen)
+	for _, line := range strings.Split(raw, "\n") {
+		if line == "" {
+			continue
+		}
+		kv := strings.SplitN(line, "=", 2)
+		if len(kv) != 2 {
+			continue
+		}
+		k, v := kv[0], kv[1]
+		switch k {
+		case "private_key":
+			b, err := hex.DecodeString(v)
+			if err == nil && len(b) == wgtypes.KeyLen {
+				if key, err := wgtypes.NewKey(b); err == nil {
+					st.PublicKey = key.PublicKey().String()
+				}
+			}
+		case "listen_port":
+			st.ListenPort, _ = strconv.Atoi(v)
+		case "fwmark":
+			st.FwMark, _ = strconv.Atoi(v)
+		case "public_key":
+			flush()
+			cur = &PeerStatus{
+				PublicKey:  hexToWGKeyBase64(v),
+				AllowedIPs: []string{},
+			}
+		case "preshared_key":
+			if cur != nil && v != zeroHex {
+				cur.HasPresharedKey = true
+			}
+		case "endpoint":
+			if cur != nil {
+				cur.Endpoint = v
+			}
+		case "allowed_ip":
+			if cur != nil {
+				cur.AllowedIPs = append(cur.AllowedIPs, v)
+			}
+		case "last_handshake_time_sec":
+			if cur != nil {
+				cur.LastHandshakeUnix, _ = strconv.ParseInt(v, 10, 64)
+			}
+		case "rx_bytes":
+			if cur != nil {
+				cur.RxBytes, _ = strconv.ParseInt(v, 10, 64)
+			}
+		case "tx_bytes":
+			if cur != nil {
+				cur.TxBytes, _ = strconv.ParseInt(v, 10, 64)
+			}
+		case "persistent_keepalive_interval":
+			if cur != nil {
+				cur.KeepaliveS, _ = strconv.Atoi(v)
+			}
+		}
+	}
+	flush()
+	st.TotalPeers = len(st.Peers)
+	return st, nil
+}
+
+func updatePeerEndpointKernel(iface string, pubKey string, endpoint *net.UDPAddr) error {
+	c, err := wgctrl.New()
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	pub, err := wgtypes.ParseKey(pubKey)
+	if err != nil {
+		return err
+	}
+	return c.ConfigureDevice(iface, wgtypes.Config{
+		Peers: []wgtypes.PeerConfig{
+			{
+				PublicKey:  pub,
+				UpdateOnly: true,
+				Endpoint:   endpoint,
+			},
+		},
+	})
+}
+
+func updatePeerEndpointUAPI(sockPath, pubKey string, endpoint *net.UDPAddr) error {
+	pub, err := wgtypes.ParseKey(pubKey)
+	if err != nil {
+		return err
+	}
+	var b strings.Builder
+	b.WriteString("set=1\n")
+	b.WriteString("public_key=" + hex.EncodeToString(pub[:]) + "\n")
+	b.WriteString("update_only=true\n")
+	b.WriteString("endpoint=" + endpoint.String() + "\n\n")
+	_, err = sendUAPI(sockPath, b.String())
+	return err
 }

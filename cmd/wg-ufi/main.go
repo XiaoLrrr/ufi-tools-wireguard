@@ -1,86 +1,108 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
+	"net"
+	"net/netip"
 	"os"
+	"runtime"
 	"strings"
 	"time"
 
 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 )
 
-const version = "1.0.0"
+const appVersion = "1.0.0"
 
 func writeJSON(v any) {
 	enc := json.NewEncoder(os.Stdout)
+	enc.SetEscapeHTML(false)
 	enc.SetIndent("", "  ")
 	_ = enc.Encode(v)
 }
 
-func fatal(format string, args ...any) {
-	fmt.Fprintf(os.Stderr, "error: "+format+"\n", args...)
+func fail(format string, args ...any) {
+	fmt.Fprintf(os.Stderr, format+"\n", args...)
 	os.Exit(1)
 }
 
 func main() {
 	if len(os.Args) < 2 {
-		printUsage()
-		os.Exit(1)
+		usage()
+		os.Exit(2)
 	}
 
-	sub := os.Args[1]
+	cmd := os.Args[1]
 	args := os.Args[2:]
 
-	switch sub {
+	switch cmd {
 	case "version", "-v", "--version":
-		fmt.Println("wg-ufi " + version)
+		fmt.Printf("wg-ufi %s (%s/%s)\n", appVersion, runtime.GOOS, runtime.GOARCH)
 
 	case "probe":
-		writeJSON(ProbeKernelWireGuard())
+		fs := flag.NewFlagSet("probe", flag.ExitOnError)
+		testCreate := fs.Bool("test-create", false, "尝试通过 Netlink 创建并删除临时接口验证内核支持")
+		_ = fs.Parse(args)
+		kwg, reason := probeKernelWireGuard(*testCreate)
+		tunPath := probeTunPath()
+		recommended := "userspace"
+		if kwg {
+			recommended = "kernel"
+		} else if tunPath == "" {
+			recommended = "unsupported"
+		}
+		writeJSON(map[string]any{
+			"version":          appVersion,
+			"os":               runtime.GOOS,
+			"arch":             runtime.GOARCH,
+			"kernel_wireguard": kwg,
+			"kernel_reason":    reason,
+			"tun_path":         tunPath,
+			"recommended_mode": recommended,
+		})
 
 	case "genkey":
 		k, err := wgtypes.GeneratePrivateKey()
 		if err != nil {
-			fatal("generate private key: %v", err)
+			fail("生成私钥失败: %v", err)
 		}
 		fmt.Println(k.String())
 
 	case "genpsk":
 		k, err := wgtypes.GenerateKey()
 		if err != nil {
-			fatal("generate preshared key: %v", err)
+			fail("生成预共享密钥失败: %v", err)
 		}
 		fmt.Println(k.String())
 
 	case "pubkey":
-		var privStr string
-		if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
-			privStr = strings.TrimSpace(args[0])
+		var raw string
+		if len(args) > 0 {
+			raw = args[0]
 		} else {
 			b, err := io.ReadAll(os.Stdin)
 			if err != nil {
-				fatal("read stdin: %v", err)
+				fail("读取 stdin 失败: %v", err)
 			}
-			privStr = strings.TrimSpace(string(b))
+			raw = string(b)
 		}
-		k, err := wgtypes.ParseKey(privStr)
+		k, err := wgtypes.ParseKey(strings.TrimSpace(raw))
 		if err != nil {
-			fatal("invalid private key: %v", err)
+			fail("私钥格式无效: %v", err)
 		}
 		fmt.Println(k.PublicKey().String())
 
-	case "genkeypair":
+	case "keypair":
 		priv, err := wgtypes.GeneratePrivateKey()
 		if err != nil {
-			fatal("generate private key: %v", err)
+			fail("生成私钥失败: %v", err)
 		}
 		psk, err := wgtypes.GenerateKey()
 		if err != nil {
-			fatal("generate preshared key: %v", err)
+			fail("生成 PSK 失败: %v", err)
 		}
 		writeJSON(map[string]string{
 			"private_key":   priv.String(),
@@ -90,210 +112,248 @@ func main() {
 
 	case "parse-conf":
 		fs := flag.NewFlagSet("parse-conf", flag.ExitOnError)
-		confPath := fs.String("conf", "", "path to wg0.conf")
-		format := fs.String("format", "json", "output format: json|env")
+		confPath := fs.String("conf", "", "WireGuard 配置文件路径")
+		hideKeys := fs.Bool("hide-keys", true, "隐藏输出中的私钥与 PSK")
+		shOut := fs.Bool("sh", false, "以 POSIX shell 变量格式输出（供 service.sh 直接 eval）")
 		_ = fs.Parse(args)
 		if *confPath == "" {
-			fatal("--conf is required")
+			fail("必须提供 --conf")
 		}
-		cfg, err := ParseConfigFile(*confPath)
+		cfg, err := parseWGConfFile(*confPath)
 		if err != nil {
-			if *format == "env" {
-				fmt.Println("WG_CONF_VALID=0")
-				fmt.Printf("WG_CONF_ERROR=%q\n", err.Error())
-			} else {
-				writeJSON(ConfSummary{Valid: false, Errors: []string{err.Error()}})
-			}
-			os.Exit(1)
+			fail("%v", err)
 		}
-		summary := cfg.Summary()
-		if *format == "env" {
-			validInt := 0
-			if summary.Valid {
-				validInt = 1
+		if *shOut {
+			boolInt := func(b bool) int {
+				if b {
+					return 1
+				}
+				return 0
 			}
-			defV4 := 0
-			if summary.HasDefaultV4 {
-				defV4 = 1
-			}
-			defV6 := 0
-			if summary.HasDefaultV6 {
-				defV6 = 1
-			}
-			var domainPeers []string
-			for _, p := range summary.Peers {
-				if p.EndpointIsDomain && p.Endpoint != "" {
-					domainPeers = append(domainPeers, p.PublicKey+"|"+p.Endpoint)
+			safeTable := ""
+			if cfg.Table == "off" || cfg.Table == "auto" {
+				safeTable = cfg.Table
+			} else if cfg.Table != "" {
+				// Allow only digits or [a-zA-Z0-9_-]
+				ok := true
+				for _, r := range cfg.Table {
+					if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || r == '_' || r == '-') {
+						ok = false
+						break
+					}
+				}
+				if ok {
+					safeTable = cfg.Table
 				}
 			}
-			fmt.Printf("WG_CONF_VALID=%d\n", validInt)
-			fmt.Printf("WG_CONF_MTU=%d\n", summary.MTU)
-			fmt.Printf("WG_CONF_LISTEN_PORT=%d\n", summary.ListenPort)
-			fmt.Printf("WG_CONF_HAS_DEFAULT_V4=%d\n", defV4)
-			fmt.Printf("WG_CONF_HAS_DEFAULT_V6=%d\n", defV6)
-			fmt.Printf("WG_CONF_ADDR_V4='%s'\n", strings.Join(summary.AddressesV4, " "))
-			fmt.Printf("WG_CONF_ADDR_V6='%s'\n", strings.Join(summary.AddressesV6, " "))
-			fmt.Printf("WG_CONF_ALLOWED_V4='%s'\n", strings.Join(summary.AllowedV4, " "))
-			fmt.Printf("WG_CONF_ALLOWED_V6='%s'\n", strings.Join(summary.AllowedV6, " "))
-			fmt.Printf("WG_CONF_DNS_V4='%s'\n", strings.Join(summary.DNSV4, " "))
-			fmt.Printf("WG_CONF_DNS_V6='%s'\n", strings.Join(summary.DNSV6, " "))
-			fmt.Printf("WG_CONF_DOMAIN_PEERS='%s'\n", strings.Join(domainPeers, " "))
-			if !summary.Valid {
-				fmt.Printf("WG_CONF_ERROR=%q\n", strings.Join(summary.Errors, "; "))
-				os.Exit(1)
+			fmt.Printf("CONF_PUBLIC_KEY='%s'\n", cfg.PublicKey)
+			fmt.Printf("CONF_MTU=%d\n", cfg.MTU)
+			fmt.Printf("CONF_LISTEN_PORT=%d\n", cfg.ListenPort)
+			fmt.Printf("CONF_FWMARK_OFF=%d\n", boolInt(cfg.FwMarkOff))
+			if cfg.FwMark != nil {
+				fmt.Printf("CONF_FWMARK=%d\n", *cfg.FwMark)
+			} else {
+				fmt.Printf("CONF_FWMARK=0\n")
 			}
+			fmt.Printf("CONF_TABLE='%s'\n", safeTable)
+			fmt.Printf("CONF_HAS_DEFAULT_V4=%d\n", boolInt(cfg.HasDefaultV4))
+			fmt.Printf("CONF_HAS_DEFAULT_V6=%d\n", boolInt(cfg.HasDefaultV6))
+			fmt.Printf("CONF_HAS_DOMAIN_PEER=%d\n", boolInt(cfg.HasDomainPeer))
+			fmt.Printf("CONF_PEER_COUNT=%d\n", len(cfg.Peers))
+			fmt.Printf("CONF_ADDRS_V4='%s'\n", strings.Join(cfg.AddressesV4, " "))
+			fmt.Printf("CONF_ADDRS_V6='%s'\n", strings.Join(cfg.AddressesV6, " "))
+			fmt.Printf("CONF_ALLOWED_V4='%s'\n", strings.Join(cfg.AllowedIPsV4, " "))
+			fmt.Printf("CONF_ALLOWED_V6='%s'\n", strings.Join(cfg.AllowedIPsV6, " "))
+			fmt.Printf("CONF_DNS_V4='%s'\n", strings.Join(cfg.DNSV4, " "))
+			fmt.Printf("CONF_DNS_V6='%s'\n", strings.Join(cfg.DNSV6, " "))
 			return
 		}
-		writeJSON(summary)
-		if !summary.Valid {
-			os.Exit(1)
-		}
-
-	case "link-up":
-		fs := flag.NewFlagSet("link-up", flag.ExitOnError)
-		iface := fs.String("iface", "wg0", "interface name")
-		confPath := fs.String("conf", "", "path to wg0.conf")
-		mode := fs.String("mode", "kernel", "kernel or userspace")
-		mtuFlag := fs.Int("mtu", 0, "override MTU (0 uses conf or 1420)")
-		_ = fs.Parse(args)
-		if *confPath == "" {
-			fatal("--conf is required")
-		}
-		cfg, err := ParseConfigFile(*confPath)
-		if err != nil {
-			fatal("parse conf: %v", err)
-		}
-		mtu := cfg.Interface.MTU
-		if *mtuFlag > 0 {
-			mtu = *mtuFlag
-		}
-		if mtu <= 0 {
-			mtu = 1420
-		}
-		if *mode == "kernel" {
-			if err := EnsureKernelLink(*iface, mtu); err != nil {
-				fatal("%v", err)
+		if *hideKeys {
+			cfg.PrivateKey = ""
+			for i := range cfg.Peers {
+				if cfg.Peers[i].PresharedKey != "" {
+					cfg.Peers[i].PresharedKey = "***"
+				}
 			}
 		}
-		if err := SetLinkAddressesAndUp(*iface, cfg.Interface.Addresses, mtu); err != nil {
-			fatal("%v", err)
+		writeJSON(cfg)
+
+	case "link-create":
+		fs := flag.NewFlagSet("link-create", flag.ExitOnError)
+		iface := fs.String("iface", "wg0", "接口名")
+		_ = fs.Parse(args)
+		if err := createKernelWireGuardLink(*iface); err != nil {
+			fail("创建内核 WireGuard 接口 %s 失败: %v", *iface, err)
 		}
 
-	case "link-down":
-		fs := flag.NewFlagSet("link-down", flag.ExitOnError)
-		iface := fs.String("iface", "wg0", "interface name")
+	case "link-delete":
+		fs := flag.NewFlagSet("link-delete", flag.ExitOnError)
+		iface := fs.String("iface", "wg0", "接口名")
 		_ = fs.Parse(args)
-		if err := DeleteLink(*iface); err != nil {
-			fatal("%v", err)
+		if err := deleteKernelLink(*iface); err != nil {
+			fail("删除接口 %s 失败: %v", *iface, err)
 		}
 
 	case "apply":
 		fs := flag.NewFlagSet("apply", flag.ExitOnError)
-		iface := fs.String("iface", "wg0", "interface name")
-		confPath := fs.String("conf", "", "path to wg0.conf")
-		uapi := fs.String("uapi", "", "optional userspace UAPI unix socket path")
-		fwmarkStr := fs.String("fwmark", "0xca6c", "fwmark for outer UDP packets (hex or dec)")
-		prefer := fs.String("prefer", "auto", "endpoint IP family preference: auto|v4|v6")
+		iface := fs.String("iface", "wg0", "接口名")
+		confPath := fs.String("conf", "", "WireGuard 配置文件路径")
+		uapi := fs.String("uapi", "", "用户态模式 UAPI Socket 路径（为空则走内核 Netlink）")
+		fwmark := fs.Int("fwmark", 51820, "默认 FwMark 值（防回环）")
 		_ = fs.Parse(args)
 		if *confPath == "" {
-			fatal("--conf is required")
+			fail("必须提供 --conf")
 		}
-		fw, err := parseUint32Flexible(*fwmarkStr)
+		cfg, err := parseWGConfFile(*confPath)
 		if err != nil {
-			fatal("invalid --fwmark: %v", err)
+			fail("解析配置失败: %v", err)
 		}
-		cfg, err := ParseConfigFile(*confPath)
-		if err != nil {
-			fatal("parse conf: %v", err)
+		if *uapi != "" {
+			if err := applyUAPIConfig(*uapi, cfg, *fwmark); err != nil {
+				fail("下发用户态 WireGuard 配置失败: %v", err)
+			}
+		} else {
+			if err := applyKernelConfig(*iface, cfg, *fwmark); err != nil {
+				fail("下发内核 WireGuard 配置失败: %v", err)
+			}
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer cancel()
-		if err := ApplyWireGuardConfig(ctx, *iface, cfg, *uapi, fw, *prefer); err != nil {
-			fatal("%v", err)
-		}
-
-	case "daemon":
-		fs := flag.NewFlagSet("daemon", flag.ExitOnError)
-		iface := fs.String("iface", "wg0", "interface name")
-		uapi := fs.String("uapi", "", "UAPI unix socket path")
-		mtu := fs.Int("mtu", 1420, "TUN MTU")
-		verbose := fs.Bool("verbose", false, "enable verbose logging")
-		_ = fs.Parse(args)
-		if err := runUserspaceDaemon(*iface, *uapi, *mtu, *verbose); err != nil {
-			fatal("%v", err)
-		}
+		fmt.Printf("ok: applied %d peer(s) to %s\n", len(cfg.Peers), *iface)
 
 	case "status":
 		fs := flag.NewFlagSet("status", flag.ExitOnError)
-		iface := fs.String("iface", "wg0", "interface name")
-		uapi := fs.String("uapi", "", "optional userspace UAPI unix socket path")
+		iface := fs.String("iface", "wg0", "接口名")
+		uapi := fs.String("uapi", "", "用户态模式 UAPI Socket 路径")
 		_ = fs.Parse(args)
-		writeJSON(GetWireGuardStatus(*iface, *uapi))
 
-	case "set-endpoint":
-		fs := flag.NewFlagSet("set-endpoint", flag.ExitOnError)
-		iface := fs.String("iface", "wg0", "interface name")
-		pubkey := fs.String("pubkey", "", "peer public key")
-		endpoint := fs.String("endpoint", "", "host:port")
-		uapi := fs.String("uapi", "", "optional userspace UAPI unix socket path")
-		fwmarkStr := fs.String("fwmark", "0xca6c", "fwmark for DNS query")
-		prefer := fs.String("prefer", "auto", "auto|v4|v6")
-		_ = fs.Parse(args)
-		if *pubkey == "" || *endpoint == "" {
-			fatal("--pubkey and --endpoint are required")
+		var st *InterfaceStatus
+		var err error
+		if *uapi != "" {
+			if _, statErr := os.Stat(*uapi); statErr == nil {
+				st, err = queryUAPIStatus(*iface, *uapi)
+			}
 		}
-		fw, err := parseUint32Flexible(*fwmarkStr)
-		if err != nil {
-			fatal("invalid --fwmark: %v", err)
+		if st == nil {
+			st, err = queryKernelStatus(*iface)
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		resolved, err := SetPeerEndpoint(ctx, *iface, *pubkey, *endpoint, *uapi, fw, *prefer)
-		if err != nil {
-			fatal("%v", err)
+		if err != nil || st == nil {
+			st = &InterfaceStatus{
+				Running:   false,
+				Mode:      "stopped",
+				Iface:     *iface,
+				Addresses: []string{},
+				Peers:     []PeerStatus{},
+			}
 		}
-		fmt.Println(resolved)
+		writeJSON(st)
 
-	case "resolve":
-		fs := flag.NewFlagSet("resolve", flag.ExitOnError)
-		endpoint := fs.String("endpoint", "", "host:port")
-		fwmarkStr := fs.String("fwmark", "0xca6c", "fwmark for DNS query")
-		prefer := fs.String("prefer", "auto", "auto|v4|v6")
+	case "daemon":
+		fs := flag.NewFlagSet("daemon", flag.ExitOnError)
+		iface := fs.String("iface", "wg0", "接口名")
+		uapi := fs.String("uapi", "/data/kano_wireguard/run/wg0.sock", "UAPI Socket 路径")
+		mtu := fs.Int("mtu", 1420, "TUN MTU")
+		verbose := fs.Bool("verbose", false, "输出详细日志")
 		_ = fs.Parse(args)
-		if *endpoint == "" {
-			fatal("--endpoint is required")
+		lvl := 1 // LogLevelError
+		if *verbose {
+			lvl = 2 // LogLevelVerbose
 		}
-		fw, err := parseUint32Flexible(*fwmarkStr)
+		if err := runUserspaceDaemon(*iface, *uapi, *mtu, lvl); err != nil {
+			fail("%v", err)
+		}
+
+	case "refresh-endpoints":
+		fs := flag.NewFlagSet("refresh-endpoints", flag.ExitOnError)
+		iface := fs.String("iface", "wg0", "接口名")
+		confPath := fs.String("conf", "", "配置文件路径")
+		uapi := fs.String("uapi", "", "用户态模式 UAPI Socket 路径")
+		staleSec := fs.Int64("stale-sec", 180, "握手超时阈值（秒）")
+		_ = fs.Parse(args)
+		if *confPath == "" {
+			fail("必须提供 --conf")
+		}
+		cfg, err := parseWGConfFile(*confPath)
 		if err != nil {
-			fatal("invalid --fwmark: %v", err)
+			fail("解析配置失败: %v", err)
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		ua, err := ResolveEndpoint(ctx, *endpoint, *prefer, fw)
-		if err != nil {
-			fatal("%v", err)
+		var st *InterfaceStatus
+		useUAPI := false
+		if *uapi != "" {
+			if _, statErr := os.Stat(*uapi); statErr == nil {
+				st, err = queryUAPIStatus(*iface, *uapi)
+				useUAPI = true
+			}
 		}
-		fmt.Println(ua.String())
+		if st == nil {
+			st, err = queryKernelStatus(*iface)
+		}
+		if err != nil || st == nil || !st.Running {
+			os.Exit(0)
+		}
+
+		curMap := map[string]PeerStatus{}
+		for _, p := range st.Peers {
+			curMap[p.PublicKey] = p
+		}
+
+		updated := 0
+		for _, pc := range cfg.Peers {
+			if pc.Endpoint == "" {
+				continue
+			}
+			host, _, err := net.SplitHostPort(pc.Endpoint)
+			if err != nil {
+				continue
+			}
+			if _, err := netip.ParseAddr(host); err == nil {
+				continue // Literal IP, no DNS refresh needed
+			}
+			live, ok := curMap[pc.PublicKey]
+			if !ok {
+				continue
+			}
+			if live.LastHandshakeUnix > 0 && live.LastHandshakeAgoS < *staleSec {
+				continue // Healthy handshake
+			}
+			resolved, err := resolveEndpoint(pc.Endpoint, 5*time.Second)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "ddns: 解析 %s 失败: %v\n", pc.Endpoint, err)
+				continue
+			}
+			if resolved.String() == live.Endpoint {
+				continue
+			}
+			if useUAPI {
+				err = updatePeerEndpointUAPI(*uapi, pc.PublicKey, resolved)
+			} else {
+				err = updatePeerEndpointKernel(*iface, pc.PublicKey, resolved)
+			}
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "ddns: 更新 Peer Endpoint 失败: %v\n", err)
+				continue
+			}
+			fmt.Printf("ddns: updated peer %s... endpoint %s -> %s\n", pc.PublicKey[:8], live.Endpoint, resolved.String())
+			updated++
+		}
+		if updated == 0 {
+			fmt.Println("ddns: no endpoint changes")
+		}
 
 	default:
-		printUsage()
-		os.Exit(1)
+		usage()
+		os.Exit(2)
 	}
 }
 
-func printUsage() {
-	fmt.Fprintf(os.Stderr, `wg-ufi %s - All-in-one WireGuard controller for UFI-TOOLS (ZTE U30 Air / F50)
-
-Usage:
-  wg-ufi probe
-  wg-ufi genkey | pubkey | genpsk | genkeypair
-  wg-ufi parse-conf --conf <file>
-  wg-ufi link-up --iface wg0 --conf <file> [--mode kernel|userspace] [--mtu 1420]
-  wg-ufi link-down --iface wg0
-  wg-ufi apply --iface wg0 --conf <file> [--uapi <sock>] [--fwmark 0xca6c] [--prefer auto|v4|v6]
-  wg-ufi daemon --iface wg0 --uapi <sock> [--mtu 1420] [--verbose]
+func usage() {
+	fmt.Println(`wg-ufi - UFI-TOOLS WireGuard 控制工具 (Kernel Netlink + Userspace wireguard-go)
+用法:
+  wg-ufi probe [--test-create]
+  wg-ufi keypair | genkey | genpsk | pubkey [privkey]
+  wg-ufi parse-conf --conf <file> [--hide-keys=true]
+  wg-ufi link-create --iface wg0
+  wg-ufi link-delete --iface wg0
+  wg-ufi apply --iface wg0 --conf <file> [--uapi <sock>] [--fwmark 51820]
   wg-ufi status --iface wg0 [--uapi <sock>]
-  wg-ufi set-endpoint --iface wg0 --pubkey <key> --endpoint <host:port> [--uapi <sock>] [--fwmark 0xca6c] [--prefer auto|v4|v6]
-  wg-ufi resolve --endpoint <host:port> [--fwmark 0xca6c] [--prefer auto|v4|v6]
-`, version)
+  wg-ufi daemon --iface wg0 --uapi <sock> [--mtu 1420] [--verbose]
+  wg-ufi refresh-endpoints --iface wg0 --conf <file> [--uapi <sock>] [--stale-sec 180]`)
 }

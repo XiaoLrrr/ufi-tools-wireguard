@@ -1,0 +1,20 @@
+{
+  "download_url": "https://github.com/XiaoLrrr/ufi-tools-wireguard/releases/download/v2.0.0",
+  "res": {
+    "code": 200,
+    "message": "success",
+    "data": {
+      "content": [
+        {
+          "name": "WireGuard组网插件.js",
+          "modified": "2026-11-27T18:03:55+08:00",
+          "size": 64233,
+          "is_dir": false,
+          "hash_info": {
+            "md5": "fd0d2b865dfb140cddedf16d0009a062"
+          }
+        }
+      ]
+    }
+  }
+}

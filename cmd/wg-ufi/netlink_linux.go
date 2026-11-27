@@ -3,184 +3,147 @@
 package main
 
 import (
+	"compress/gzip"
+	"encoding/binary"
 	"errors"
 	"fmt"
-	"net"
+	"io"
 	"os"
 	"strings"
 	"syscall"
 
-	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
 )
 
-type ProbeResult struct {
-	KernelModule    bool   `json:"kernel_module"`
-	ModuleVersion   string `json:"module_version,omitempty"`
-	NetlinkCreateOK bool   `json:"netlink_create_ok"`
-	NetlinkError    string `json:"netlink_error,omitempty"`
-	TunAvailable    bool   `json:"tun_available"`
-	TunPath         string `json:"tun_path,omitempty"`
-	RecommendedMode string `json:"recommended_mode"`
+const (
+	iflaIfName   = 3
+	iflaLinkInfo = 18
+	iflaInfoKind = 1
+	nlaFNested   = 0x8000
+)
+
+func align4(n int) int {
+	return (n + 3) &^ 3
 }
 
-type LinkInfo struct {
-	Exists    bool     `json:"exists"`
-	Up        bool     `json:"up"`
-	Type      string   `json:"type,omitempty"`
-	MTU       int      `json:"mtu"`
-	Addresses []string `json:"addresses"`
+func appendAttr(buf []byte, attrType uint16, payload []byte) []byte {
+	attrLen := 4 + len(payload)
+	padded := align4(attrLen)
+	start := len(buf)
+	buf = append(buf, make([]byte, padded)...)
+	binary.LittleEndian.PutUint16(buf[start:start+2], uint16(attrLen))
+	binary.LittleEndian.PutUint16(buf[start+2:start+4], attrType)
+	copy(buf[start+4:], payload)
+	return buf
 }
 
-func ProbeKernelWireGuard() ProbeResult {
-	res := ProbeResult{
-		RecommendedMode: "none",
-	}
-
-	if st, err := os.Stat("/sys/module/wireguard"); err == nil && st.IsDir() {
-		res.KernelModule = true
-		if b, err := os.ReadFile("/sys/module/wireguard/version"); err == nil {
-			res.ModuleVersion = strings.TrimSpace(string(b))
-		}
-	}
-
-	for _, p := range []string{"/dev/net/tun", "/dev/tun"} {
-		if _, err := os.Stat(p); err == nil {
-			res.TunAvailable = true
-			res.TunPath = p
-			break
-		}
-	}
-
-	const probeIface = "wg_ufi_prb"
-	if existing, err := netlink.LinkByName(probeIface); err == nil {
-		_ = netlink.LinkDel(existing)
-	}
-	probeLink := &netlink.GenericLink{
-		LinkAttrs: netlink.LinkAttrs{Name: probeIface},
-		LinkType:  "wireguard",
-	}
-	if err := netlink.LinkAdd(probeLink); err == nil {
-		res.NetlinkCreateOK = true
-		if created, err2 := netlink.LinkByName(probeIface); err2 == nil {
-			_ = netlink.LinkDel(created)
-		}
-	} else {
-		res.NetlinkError = err.Error()
-	}
-
-	if res.NetlinkCreateOK || res.KernelModule {
-		res.RecommendedMode = "kernel"
-	} else if res.TunAvailable {
-		res.RecommendedMode = "userspace"
-	}
-	return res
-}
-
-func EnsureKernelLink(iface string, mtu int) error {
-	link, err := netlink.LinkByName(iface)
+func sendNetlinkRoute(msgType uint16, flags uint16, attrs []byte) error {
+	fd, err := unix.Socket(unix.AF_NETLINK, unix.SOCK_RAW, unix.NETLINK_ROUTE)
 	if err != nil {
-		wgLink := &netlink.GenericLink{
-			LinkAttrs: netlink.LinkAttrs{
-				Name: iface,
-				MTU:  mtu,
-			},
-			LinkType: "wireguard",
-		}
-		if err := netlink.LinkAdd(wgLink); err != nil {
-			return fmt.Errorf("netlink LinkAdd(%s, type=wireguard): %w", iface, err)
-		}
-		return nil
+		return err
 	}
-	if link.Type() != "wireguard" {
-		if err := netlink.LinkDel(link); err != nil {
-			return fmt.Errorf("existing link %s has type %s and could not be deleted: %w", iface, link.Type(), err)
-		}
-		wgLink := &netlink.GenericLink{
-			LinkAttrs: netlink.LinkAttrs{
-				Name: iface,
-				MTU:  mtu,
-			},
-			LinkType: "wireguard",
-		}
-		if err := netlink.LinkAdd(wgLink); err != nil {
-			return fmt.Errorf("netlink recreate LinkAdd(%s): %w", iface, err)
-		}
-	}
-	return nil
-}
+	defer unix.Close(fd)
 
-func DeleteLink(iface string) error {
-	link, err := netlink.LinkByName(iface)
+	sa := &unix.SockaddrNetlink{Family: unix.AF_NETLINK}
+	if err := unix.Bind(fd, sa); err != nil {
+		return err
+	}
+
+	// nlmsghdr (16) + ifinfomsg (16) + attrs
+	totalLen := 16 + 16 + len(attrs)
+	msg := make([]byte, totalLen)
+	binary.LittleEndian.PutUint32(msg[0:4], uint32(totalLen))
+	binary.LittleEndian.PutUint16(msg[4:6], msgType)
+	binary.LittleEndian.PutUint16(msg[6:8], flags)
+	binary.LittleEndian.PutUint32(msg[8:12], 1) // seq
+	binary.LittleEndian.PutUint32(msg[12:16], 0)
+	// ifinfomsg is all zeros (AF_UNSPEC)
+	copy(msg[32:], attrs)
+
+	if err := unix.Sendto(fd, msg, 0, &unix.SockaddrNetlink{Family: unix.AF_NETLINK}); err != nil {
+		return err
+	}
+
+	resp := make([]byte, 4096)
+	n, _, err := unix.Recvfrom(fd, resp, 0)
 	if err != nil {
-		var lnf netlink.LinkNotFoundError
-		if errors.As(err, &lnf) {
+		return err
+	}
+	if n < 20 {
+		return fmt.Errorf("netlink 响应过短 (%d 字节)", n)
+	}
+	rType := binary.LittleEndian.Uint16(resp[4:6])
+	if rType == unix.NLMSG_ERROR {
+		errCode := int32(binary.LittleEndian.Uint32(resp[16:20]))
+		if errCode == 0 {
 			return nil
 		}
-		return nil
-	}
-	return netlink.LinkDel(link)
-}
-
-func SetLinkAddressesAndUp(iface string, cidrs []string, mtu int) error {
-	link, err := netlink.LinkByName(iface)
-	if err != nil {
-		return fmt.Errorf("link %s not found: %w", iface, err)
-	}
-
-	// Remove stale global addresses before applying new ones
-	if existing, err := netlink.AddrList(link, netlink.FAMILY_ALL); err == nil {
-		for _, a := range existing {
-			if a.IP != nil && a.IP.IsLinkLocalUnicast() {
-				continue
-			}
-			_ = netlink.AddrDel(link, &a)
-		}
-	}
-
-	for _, raw := range cidrs {
-		norm, _, err := normalizeAddressCIDR(raw)
-		if err != nil {
-			return fmt.Errorf("invalid address %q: %w", raw, err)
-		}
-		nlAddr, err := netlink.ParseAddr(norm)
-		if err != nil {
-			return fmt.Errorf("parse netlink addr %q: %w", norm, err)
-		}
-		if err := netlink.AddrReplace(link, nlAddr); err != nil && !errors.Is(err, syscall.EEXIST) {
-			return fmt.Errorf("AddrReplace(%s, %s): %w", iface, norm, err)
-		}
-	}
-
-	if mtu > 0 {
-		if err := netlink.LinkSetMTU(link, mtu); err != nil {
-			return fmt.Errorf("LinkSetMTU(%s, %d): %w", iface, mtu, err)
-		}
-	}
-
-	if err := netlink.LinkSetUp(link); err != nil {
-		return fmt.Errorf("LinkSetUp(%s): %w", iface, err)
+		return syscall.Errno(-errCode)
 	}
 	return nil
 }
 
-func GetLinkState(iface string) LinkInfo {
-	info := LinkInfo{Addresses: []string{}}
-	link, err := netlink.LinkByName(iface)
-	if err != nil {
-		return info
-	}
-	attrs := link.Attrs()
-	info.Exists = true
-	info.Up = (attrs.Flags & net.FlagUp) != 0
-	info.Type = link.Type()
-	info.MTU = attrs.MTU
+func createKernelWireGuardLink(iface string) error {
+	var info []byte
+	info = appendAttr(info, iflaInfoKind, append([]byte("wireguard"), 0))
 
-	if addrs, err := netlink.AddrList(link, netlink.FAMILY_ALL); err == nil {
-		for _, a := range addrs {
-			if a.IPNet != nil && !a.IP.IsLinkLocalUnicast() {
-				info.Addresses = append(info.Addresses, a.IPNet.String())
+	var attrs []byte
+	attrs = appendAttr(attrs, iflaIfName, append([]byte(iface), 0))
+	attrs = appendAttr(attrs, iflaLinkInfo|nlaFNested, info)
+
+	flags := uint16(unix.NLM_F_REQUEST | unix.NLM_F_ACK | unix.NLM_F_CREATE | unix.NLM_F_EXCL)
+	err := sendNetlinkRoute(unix.RTM_NEWLINK, flags, attrs)
+	if errors.Is(err, syscall.EEXIST) {
+		return nil
+	}
+	return err
+}
+
+func deleteKernelLink(iface string) error {
+	var attrs []byte
+	attrs = appendAttr(attrs, iflaIfName, append([]byte(iface), 0))
+	flags := uint16(unix.NLM_F_REQUEST | unix.NLM_F_ACK)
+	err := sendNetlinkRoute(unix.RTM_DELLINK, flags, attrs)
+	if errors.Is(err, syscall.ENODEV) {
+		return nil
+	}
+	return err
+}
+
+func probeKernelWireGuard(testCreate bool) (bool, string) {
+	if _, err := os.Stat("/sys/module/wireguard"); err == nil {
+		return true, "/sys/module/wireguard"
+	}
+	if f, err := os.Open("/proc/config.gz"); err == nil {
+		defer f.Close()
+		if gz, err := gzip.NewReader(f); err == nil {
+			defer gz.Close()
+			if data, err := io.ReadAll(gz); err == nil {
+				s := string(data)
+				if strings.Contains(s, "CONFIG_WIREGUARD=y") {
+					return true, "CONFIG_WIREGUARD=y"
+				}
+				if strings.Contains(s, "CONFIG_WIREGUARD=m") {
+					return true, "CONFIG_WIREGUARD=m"
+				}
 			}
 		}
 	}
-	return info
+	if testCreate {
+		const probeIf = "wg_ufi_prb"
+		if err := createKernelWireGuardLink(probeIf); err == nil {
+			_ = deleteKernelLink(probeIf)
+			return true, "netlink_create_ok"
+		}
+	}
+	return false, "unsupported"
+}
+
+func probeTunPath() string {
+	for _, p := range []string{"/dev/net/tun", "/dev/tun"} {
+		if _, err := os.Stat(p); err == nil {
+			return p
+		}
+	}
+	return ""
 }

@@ -1,971 +1,1208 @@
 //<script>
-(() => {
-    const PLUGIN_ID = 'KANO_WG_PANEL';
-    const MODULE_DIR = '/data/kano_wireguard';
-    const SVC = `${MODULE_DIR}/service.sh`;
+(async () => {
+    const ROOT_ID = 'IFRAME_KANO_WIREGUARD';
+    const MOD_DIR = '/data/kano_wireguard';
+    const SVC = `${MOD_DIR}/service.sh`;
+    const CONF_DIR = `${MOD_DIR}/conf`;
+    const SETTINGS_FILE = `${MOD_DIR}/settings.conf`;
+    const LOG_FILE = `${MOD_DIR}/wireguard.log`;
     const BOOT_SH = '/sdcard/ufi_tools_boot.sh';
-    const DEFAULT_ZIP_URL = 'https://github.com/XiaoLrrr/ufi-tools-wireguard/releases/latest/download/kano_wireguard.zip';
-    const GH_PROXY_PREFIX = 'https://gh-proxy.com/';
+    const UPLOAD_DIR = '/data/data/com.minikano.f50_sms/files';
+    const CURL_BIN = '/data/data/com.minikano.f50_sms/files/curl';
+    const COLLAPSE_KEY = '#collapse_kano_wg';
 
-    const oldPanel = document.getElementById(PLUGIN_ID);
-    if (oldPanel) oldPanel.remove();
+    // 清理旧实例（防止热重载或重复挂载冲突）
+    if (typeof window.__KANO_WG_CLEANUP__ === 'function') {
+        try { window.__KANO_WG_CLEANUP__(); } catch { }
+    }
+    const oldRoot = document.getElementById(ROOT_ID);
+    if (oldRoot) oldRoot.remove();
 
-    let pollTimer = null;
-    let activeTab = 'peers'; // 'peers' | 'log'
-    let currentState = null;
-    let currentConfPath = `${MODULE_DIR}/conf/wg0.conf`;
-    let uninstallClicks = 0;
-    let uninstallResetTimer = null;
-    let isBusy = false;
+    const state = {
+        installed: false,
+        running: false,
+        bootEnabled: false,
+        hotspotEnabled: false,
+        sfpState: 'unknown',
+        activeProfile: 'wg0',
+        profiles: ['wg0'],
+        rightTab: 'peers', // 'peers' | 'log'
+        lastStatus: null,
+        lastLogText: '',
+        pollTimer: null,
+        pollingInFlight: false,
+        destroyed: false,
+    };
 
-    const toast = (msg, color = '', duration = 3500) => {
+    const toast = (msg, color = '', delay = 3500) => {
         if (typeof createToast === 'function') {
-            createToast(msg, color, duration);
+            createToast(msg, color, delay);
         } else {
-            console.log('[WG]', msg);
+            console.log('[WireGuard]', msg);
         }
     };
 
-    const escapeHtml = (str) => String(str ?? '')
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;')
-        .replace(/'/g, '&#39;');
-
-    const formatBytes = (bytes) => {
-        const n = Number(bytes) || 0;
-        if (n < 1024) return `${n} B`;
-        if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KiB`;
-        if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(2)} MiB`;
-        return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
+    const esc = (s) => {
+        if (typeof escapeHtml === 'function') return escapeHtml(s);
+        return String(s ?? '')
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;');
     };
 
-    const formatAgo = (sec) => {
-        if (sec === undefined || sec === null || sec < 0) return '尚未握手';
+    const fmtBytes = (n) => {
+        const v = Number(n || 0);
+        if (typeof formatBytes === 'function') return formatBytes(v);
+        if (v < 1024) return `${v} B`;
+        if (v < 1048576) return `${(v / 1024).toFixed(2)} KB`;
+        if (v < 1073741824) return `${(v / 1048576).toFixed(2)} MB`;
+        return `${(v / 1073741824).toFixed(2)} GB`;
+    };
+
+    const fmtAgo = (sec, unixTs) => {
+        if (!unixTs || unixTs <= 0) return '尚未握手';
         if (sec < 60) return `${sec} 秒前`;
         if (sec < 3600) return `${Math.floor(sec / 60)} 分 ${sec % 60} 秒前`;
-        return `${Math.floor(sec / 3600)} 小时 ${Math.floor((sec % 3600) / 60)} 分前`;
+        const h = Math.floor(sec / 3600);
+        const m = Math.floor((sec % 3600) / 60);
+        return `${h} 小时 ${m} 分前`;
     };
 
-    const shortKey = (k) => {
-        if (!k || k.length < 16) return k || '-';
-        return `${k.slice(0, 10)}...${k.slice(-6)}`;
+    const randId = () => Math.random().toString(36).slice(2, 8);
+
+    const checkRoot = async () => {
+        try {
+            const res = await runShellWithRoot('whoami', 5000);
+            return !!(res && res.success && String(res.content || '').includes('root'));
+        } catch {
+            return false;
+        }
+    };
+
+    const requireRoot = async () => {
+        if (!(await checkRoot())) {
+            toast('未开启「高级功能」或 Root Shell 不可用，请先开启高级功能！', 'red', 5000);
+            return false;
+        }
+        return true;
     };
 
     const isWeakToken = () => {
         try {
             if (typeof SHA256 === 'function' && typeof KANO_TOKEN === 'string' && KANO_TOKEN) {
-                const weak = ['admin', 'password', '666', '6666', '12345', '123456', '1234567', '12345678', '123456789', '1234567890', 'root'];
-                const cur = KANO_TOKEN.toUpperCase();
-                return weak.some(w => SHA256(w).toUpperCase() === cur);
+                const weak = ['admin', 'password', '123456', '12345678', 'root'];
+                return weak.some(w => SHA256(w) === KANO_TOKEN.toUpperCase());
             }
-        } catch {}
+        } catch { }
         return false;
     };
 
-    const checkRoot = async () => {
-        try {
-            const res = await runShellWithRoot('whoami', 8000);
-            return !!(res && res.success && res.content && res.content.includes('root'));
-        } catch {
-            return false;
-        }
+    const isInstalled = async () => {
+        const res = await runShellWithRoot(`test -x "${MOD_DIR}/bin/wg-ufi" && test -x "${SVC}" && echo YES || echo NO`, 5000);
+        return !!(res && res.success && String(res.content || '').includes('YES'));
     };
 
-    const checkInstalled = async () => {
-        try {
-            const res = await runShellWithRoot(`test -f ${SVC} && test -f ${MODULE_DIR}/bin/wg-ufi && echo YES || echo NO`, 8000);
-            return !!(res && res.content && res.content.includes('YES'));
-        } catch {
-            return false;
-        }
-    };
-
-    const uploadTextFileToDevice = async (content, filename, targetPath, chmodMode = '600') => {
-        const clean = content.replace(/\r\n/g, '\n');
-        const file = new File([clean], filename, { type: 'text/plain' });
+    // 通过 UFI-TOOLS 原生 /api/upload_img 写入任意文本或二进制文件到设备指定路径
+    const uploadTextToDevice = async (textContent, filename, destPath, chmodMode = '600') => {
+        const file = new File([textContent], filename, { type: 'text/plain' });
         const formData = new FormData();
         formData.append('file', file);
-
-        const resp = await fetch(`${KANO_baseURL}/upload_img`, {
+        const upRes = await (await fetch(`${KANO_baseURL}/upload_img`, {
             method: 'POST',
             headers: common_headers,
             body: formData,
-        });
-        const res = await resp.json();
-        if (!res || !res.url) {
-            throw new Error(res?.error || 'upload_img 上传失败');
+        })).json();
+        if (!upRes || !upRes.url) {
+            throw new Error(upRes?.error || '文件上传接口返回为空');
         }
-        const uploadedPath = `/data/data/com.minikano.f50_sms/files${res.url}`;
-        const mv = await runShellWithRoot(`
-            mkdir -p "$(dirname '${targetPath}')" &&
-            mv '${uploadedPath}' '${targetPath}' &&
-            chmod ${chmodMode} '${targetPath}' &&
-            sed -i 's/\\r$//' '${targetPath}'
+        const srcPath = `${UPLOAD_DIR}${upRes.url}`;
+        const mvRes = await runShellWithRoot(`
+            mkdir -p "$(dirname '${destPath}')"
+            mv "${srcPath}" "${destPath}"
+            sed -i 's/\\r$//' "${destPath}" 2>/dev/null
+            chmod ${chmodMode} "${destPath}"
+            test -f "${destPath}" && echo OK
         `, 15000);
-        if (!mv || !mv.success) {
-            throw new Error(mv?.content || '写入目标路径失败');
+        if (!mvRes.success || !String(mvRes.content || '').includes('OK')) {
+            throw new Error(mvRes.content || '移动到目标目录失败');
         }
+        return true;
     };
 
-    const deployUploadedZip = async (zipFile) => {
-        if (isBusy) return;
-        if (!(await checkRoot())) return toast('未开启 UFI-TOOLS「高级功能」，无法部署！', 'red', 5000);
-        isBusy = true;
+    const uploadBinaryFileToDevice = async (file, destPath) => {
+        const formData = new FormData();
+        formData.append('file', file);
+        const upRes = await (await fetch(`${KANO_baseURL}/upload_img`, {
+            method: 'POST',
+            headers: common_headers,
+            body: formData,
+        })).json();
+        if (!upRes || !upRes.url) {
+            throw new Error(upRes?.error || '上传安装包失败');
+        }
+        const srcPath = `${UPLOAD_DIR}${upRes.url}`;
+        const mvRes = await runShellWithRoot(`mv "${srcPath}" "${destPath}" && test -f "${destPath}" && echo OK`, 20000);
+        if (!mvRes.success || !String(mvRes.content || '').includes('OK')) {
+            throw new Error(mvRes.content || '移动离线包失败');
+        }
+        return true;
+    };
+
+    const installFromZipOnDevice = async (zipPath) => {
+        toast('正在解压并部署 WireGuard 组件...', '', 5000);
+        const res = await runShellWithRoot(`
+            set -e
+            mkdir -p "${MOD_DIR}_tmp"
+            rm -rf "${MOD_DIR}_tmp"/*
+            unzip -o "${zipPath}" -d "${MOD_DIR}_tmp" >/dev/null
+            SRC_ROOT="${MOD_DIR}_tmp"
+            if [ -d "${MOD_DIR}_tmp/kano_wireguard" ]; then
+                SRC_ROOT="${MOD_DIR}_tmp/kano_wireguard"
+            elif [ -d "${MOD_DIR}_tmp/device" ]; then
+                SRC_ROOT="${MOD_DIR}_tmp/device"
+            fi
+            mkdir -p "${MOD_DIR}/bin" "${CONF_DIR}" "${MOD_DIR}/flag" "${MOD_DIR}/run"
+            if [ -f "$SRC_ROOT/bin/wg-ufi" ]; then
+                cp -f "$SRC_ROOT/bin/wg-ufi" "${MOD_DIR}/bin/wg-ufi"
+            elif [ -f "$SRC_ROOT/wg-ufi" ]; then
+                cp -f "$SRC_ROOT/wg-ufi" "${MOD_DIR}/bin/wg-ufi"
+            fi
+            cp -f "$SRC_ROOT/service.sh" "${SVC}"
+            if [ -f "$SRC_ROOT/settings.conf" ] && [ ! -f "${SETTINGS_FILE}" ]; then
+                cp -f "$SRC_ROOT/settings.conf" "${SETTINGS_FILE}"
+            fi
+            if [ -f "$SRC_ROOT/conf/wg0.conf" ] && [ ! -f "${CONF_DIR}/wg0.conf" ]; then
+                cp -f "$SRC_ROOT/conf/wg0.conf" "${CONF_DIR}/wg0.conf"
+            elif [ -f "$SRC_ROOT/conf/wg0.conf.example" ] && [ ! -f "${CONF_DIR}/wg0.conf" ]; then
+                cp -f "$SRC_ROOT/conf/wg0.conf.example" "${CONF_DIR}/wg0.conf"
+            fi
+            sed -i 's/\\r$//' "${SVC}" "${SETTINGS_FILE}" 2>/dev/null || true
+            chmod 755 "${MOD_DIR}/bin/wg-ufi" "${SVC}"
+            chmod 600 "${CONF_DIR}"/*.conf 2>/dev/null || true
+            rm -rf "${MOD_DIR}_tmp" "${zipPath}"
+            test -x "${MOD_DIR}/bin/wg-ufi" && test -x "${SVC}"
+            "${SVC}" probe
+        `, 60000);
+        if (!res.success || !String(res.content || '').includes('recommended_mode')) {
+            throw new Error(`部署校验失败：${res.content || '请确认压缩包内含 bin/wg-ufi 与 service.sh'}`);
+        }
+        return res.content;
+    };
+
+    const copyToClipboard = async (text) => {
         try {
-            toast('正在上传离线包 kano_wireguard.zip ...', 'blue', 4000);
-            const formData = new FormData();
-            formData.append('file', zipFile, 'kano_wireguard.zip');
-            const resp = await fetch(`${KANO_baseURL}/upload_img`, {
-                method: 'POST',
-                headers: common_headers,
-                body: formData,
-            });
-            const up = await resp.json();
-            if (!up || !up.url) throw new Error(up?.error || '上传失败');
-
-            const srcZip = `/data/data/com.minikano.f50_sms/files${up.url}`;
-            toast('正在解压并初始化 /data/kano_wireguard ...', 'blue', 4000);
-            const installCmd = `
-                mkdir -p /data/kano_wireguard_tmp &&
-                rm -rf /data/kano_wireguard_tmp/* &&
-                unzip -o '${srcZip}' -d /data/kano_wireguard_tmp &&
-                rm -f '${srcZip}' &&
-                mkdir -p ${MODULE_DIR}/bin ${MODULE_DIR}/conf/profiles ${MODULE_DIR}/flag ${MODULE_DIR}/run &&
-                SRC_DIR=/data/kano_wireguard_tmp &&
-                [ -d /data/kano_wireguard_tmp/kano_wireguard ] && SRC_DIR=/data/kano_wireguard_tmp/kano_wireguard ;
-                cp -f "$SRC_DIR/bin/wg-ufi" ${MODULE_DIR}/bin/wg-ufi &&
-                cp -f "$SRC_DIR/service.sh" ${SVC} &&
-                if [ ! -f ${MODULE_DIR}/settings.conf ] && [ -f "$SRC_DIR/settings.conf" ]; then cp -f "$SRC_DIR/settings.conf" ${MODULE_DIR}/settings.conf; fi &&
-                if [ ! -f ${MODULE_DIR}/conf/wg0.conf ] && [ -f "$SRC_DIR/conf/wg0.conf.example" ]; then cp -f "$SRC_DIR/conf/wg0.conf.example" ${MODULE_DIR}/conf/wg0.conf; fi &&
-                chmod 755 ${MODULE_DIR}/bin/wg-ufi ${SVC} &&
-                chmod 600 ${MODULE_DIR}/conf/wg0.conf 2>/dev/null || true &&
-                sed -i 's/\\r$//' ${SVC} ${MODULE_DIR}/settings.conf 2>/dev/null || true &&
-                touch ${MODULE_DIR}/flag/enableHotspotAccess &&
-                rm -rf /data/kano_wireguard_tmp &&
-                ${SVC} probe
-            `;
-            const res = await runShellWithRoot(installCmd, 60000);
-            if (!res || !res.success) {
-                throw new Error(res?.content || '解压安装失败');
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+                await navigator.clipboard.writeText(text);
+                toast('已复制到剪贴板', 'green', 2000);
+                return;
             }
-            toast('WireGuard 离线包部署成功！默认已启用热点转发，请填写 OpenWrt 配置后启动。', 'green', 6000);
-            await refreshAll(true);
-        } catch (e) {
-            toast(`离线部署失败: ${e.message || e}`, 'red', 6000);
-        } finally {
-            isBusy = false;
-        }
-    };
-
-    const deployOnlineZip = async (url) => {
-        if (isBusy) return;
-        if (!(await checkRoot())) return toast('未开启 UFI-TOOLS「高级功能」，无法安装！', 'red', 5000);
-        if (!url || !/^https?:\/\//i.test(url.trim())) {
-            return toast('请输入有效的 http(s) 下载链接', 'red', 4000);
-        }
-        isBusy = true;
-        const safeUrl = url.trim().replace(/'/g, '');
-        const logPath = '/data/wg_download.log';
-        const zipPath = '/data/kano_wireguard.zip';
-
-        let fixedToast = null;
-        let pollDL = null;
+        } catch { }
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.cssText = 'position:fixed;opacity:0;left:-9999px;';
+        document.body.appendChild(ta);
+        ta.select();
         try {
-            if (isWeakToken()) {
-                toast('提示：检测到默认弱口令，建议在 UFI-TOOLS 中修改更复杂的后台口令。', 'orange', 5000);
-            }
-            toast('开始后台下载 WireGuard 安装包...', 'blue', 3000);
-            const startDL = await runShellWithRoot(`
-                rm -f ${logPath} ${zipPath}
-                (/data/data/com.minikano.f50_sms/files/curl -fSL --connect-timeout 15 --max-time 300 '${safeUrl}' -o ${zipPath} --write-out "\\nDOWNLOAD_OK %{size_download}\\n" > ${logPath} 2>&1 || echo "\\nDOWNLOAD_FAIL\\n" >> ${logPath}) &
-            `, 15000);
-            if (!startDL || !startDL.success) throw new Error('启动下载任务失败');
-
-            if (typeof createFixedToast === 'function') {
-                fixedToast = createFixedToast('kano_wg_dl_toast', '<pre style="white-space:pre-wrap;min-width:280px;margin:0;">正在连接下载源...</pre>', '');
-            }
-
-            let status = 'pending';
-            for (let i = 0; i < 300; i++) {
-                await new Promise(r => setTimeout(r, 1000));
-                const dlog = await runShellWithRoot(`tail -n 6 ${logPath} 2>/dev/null`, 5000);
-                const txt = (dlog && dlog.content) ? dlog.content : '';
-                if (fixedToast && fixedToast.el) {
-                    fixedToast.el.innerHTML = `<pre style="white-space:pre-wrap;min-width:280px;margin:0;font-size:12px;">${escapeHtml(txt || '下载中...')}</pre>`;
-                }
-                if (txt.includes('DOWNLOAD_OK')) {
-                    status = 'ok';
-                    break;
-                }
-                if (txt.includes('DOWNLOAD_FAIL')) {
-                    status = 'fail';
-                    break;
-                }
-            }
-
-            if (fixedToast && fixedToast.close) fixedToast.close();
-            await runShellWithRoot(`rm -f ${logPath}`, 5000);
-
-            if (status !== 'ok') {
-                throw new Error(status === 'fail' ? '下载失败，请尝试切换「GitHub 镜像加速」或使用离线包上传' : '下载超时');
-            }
-
-            toast('下载完成，正在解压并安装...', 'blue', 4000);
-            const unzipRes = await runShellWithRoot(`
-                mkdir -p /data/kano_wireguard_tmp &&
-                rm -rf /data/kano_wireguard_tmp/* &&
-                unzip -o ${zipPath} -d /data/kano_wireguard_tmp &&
-                rm -f ${zipPath} &&
-                mkdir -p ${MODULE_DIR}/bin ${MODULE_DIR}/conf/profiles ${MODULE_DIR}/flag ${MODULE_DIR}/run &&
-                SRC_DIR=/data/kano_wireguard_tmp &&
-                [ -d /data/kano_wireguard_tmp/kano_wireguard ] && SRC_DIR=/data/kano_wireguard_tmp/kano_wireguard ;
-                cp -f "$SRC_DIR/bin/wg-ufi" ${MODULE_DIR}/bin/wg-ufi &&
-                cp -f "$SRC_DIR/service.sh" ${SVC} &&
-                if [ ! -f ${MODULE_DIR}/settings.conf ] && [ -f "$SRC_DIR/settings.conf" ]; then cp -f "$SRC_DIR/settings.conf" ${MODULE_DIR}/settings.conf; fi &&
-                if [ ! -f ${MODULE_DIR}/conf/wg0.conf ] && [ -f "$SRC_DIR/conf/wg0.conf.example" ]; then cp -f "$SRC_DIR/conf/wg0.conf.example" ${MODULE_DIR}/conf/wg0.conf; fi &&
-                chmod 755 ${MODULE_DIR}/bin/wg-ufi ${SVC} &&
-                chmod 600 ${MODULE_DIR}/conf/wg0.conf 2>/dev/null || true &&
-                sed -i 's/\\r$//' ${SVC} ${MODULE_DIR}/settings.conf 2>/dev/null || true &&
-                touch ${MODULE_DIR}/flag/enableHotspotAccess &&
-                rm -rf /data/kano_wireguard_tmp &&
-                ${SVC} probe
-            `, 60000);
-            if (!unzipRes || !unzipRes.success) throw new Error(unzipRes?.content || '解压安装失败');
-
-            toast('WireGuard 安装成功！请填入 OpenWrt 客户端配置并启动。', 'green', 6000);
-            await refreshAll(true);
-        } catch (e) {
-            if (fixedToast && fixedToast.close) fixedToast.close();
-            toast(`在线安装失败: ${e.message || e}`, 'red', 7000);
-        } finally {
-            if (pollDL) clearInterval(pollDL);
-            isBusy = false;
+            document.execCommand('copy');
+            toast('已复制到剪贴板', 'green', 2000);
+        } catch {
+            toast('复制失败，请手动选中复制', 'red', 2500);
         }
+        ta.remove();
     };
+
+    const downloadTextAsFile = (filename, content) => {
+        const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        a.style.display = 'none';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+    };
+
+    // 等待主界面容器挂载
+    let anchor = null;
+    for (let i = 0; i < 60; i++) {
+        anchor = document.querySelector('.functions-container');
+        if (anchor) break;
+        await new Promise(r => setTimeout(r, 150));
+    }
+    if (!anchor) return;
+
+    const html = `
+<div id="${ROOT_ID}" style="width:100%;margin-top:10px;">
+    <style>
+        #${ROOT_ID} .wg-bar { display:flex; flex-wrap:wrap; gap:6px; align-items:center; margin-bottom:8px; }
+        #${ROOT_ID} .wg-chip {
+            display:inline-flex; align-items:center; gap:5px;
+            padding:4px 9px; border-radius:8px; font-size:12px;
+            background:var(--dark-tag-color, rgba(75,85,99,0.5));
+            color:var(--dark-text-color, #eee);
+        }
+        #${ROOT_ID} .wg-chip-ok { background:rgba(16,185,129,0.22); border:1px solid rgba(16,185,129,0.55); color:#6ee7b7; }
+        #${ROOT_ID} .wg-chip-off { background:rgba(239,68,68,0.18); border:1px solid rgba(239,68,68,0.45); color:#fca5a5; }
+        #${ROOT_ID} .wg-chip-warn { background:rgba(245,158,11,0.22); border:1px solid rgba(245,158,11,0.55); color:#fcd34d; }
+        #${ROOT_ID} .wg-chip-info { background:rgba(56,189,248,0.18); border:1px solid rgba(56,189,248,0.45); color:#7dd3fc; }
+        #${ROOT_ID} .wg-grid { display:flex; flex-wrap:wrap; gap:10px; width:100%; }
+        #${ROOT_ID} .wg-col { flex:1 1 320px; min-width:0; display:flex; flex-direction:column; gap:6px; }
+        #${ROOT_ID} .wg-head { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:6px; }
+        #${ROOT_ID} .wg-head-actions { display:flex; flex-wrap:wrap; gap:4px; align-items:center; }
+        #${ROOT_ID} .wg-mini-btn { margin:0 !important; padding:3px 8px; font-size:12px; cursor:pointer; }
+        #${ROOT_ID} .wg-editor {
+            width:100%; height:320px; box-sizing:border-box;
+            font-family:ui-monospace,SFMono-Regular,Consolas,monospace;
+            font-size:12px !important; line-height:1.45;
+            padding:8px; border-radius:8px; border:1px solid rgba(255,255,255,0.16);
+            background:rgba(15,23,42,0.75); color:#e2e8f0;
+            white-space:pre; overflow:auto; resize:vertical;
+        }
+        #${ROOT_ID} .wg-log {
+            width:100%; height:320px; box-sizing:border-box;
+            font-family:ui-monospace,SFMono-Regular,Consolas,monospace;
+            font-size:11.5px !important; line-height:1.45;
+            padding:8px; border-radius:8px; border:1px solid rgba(255,255,255,0.14);
+            background:rgba(0,0,0,0.72); color:#4ade80;
+            white-space:pre-wrap; word-break:break-all; overflow:auto;
+        }
+        #${ROOT_ID} .wg-peers-box {
+            width:100%; height:320px; box-sizing:border-box; overflow:auto;
+            padding:8px; border-radius:8px; border:1px solid rgba(255,255,255,0.14);
+            background:rgba(15,23,42,0.58); display:flex; flex-direction:column; gap:8px;
+        }
+        #${ROOT_ID} .wg-peer-card {
+            padding:8px 10px; border-radius:8px; font-size:12px; line-height:1.5;
+            background:rgba(255,255,255,0.06); border:1px solid rgba(255,255,255,0.1);
+        }
+        #${ROOT_ID} .wg-peer-row { display:flex; flex-wrap:wrap; justify-content:space-between; gap:6px; align-items:center; }
+        #${ROOT_ID} .wg-mono { font-family:ui-monospace,SFMono-Regular,Consolas,monospace; font-size:11.5px; }
+        #${ROOT_ID} .wg-install-box {
+            padding:16px; border-radius:10px; background:rgba(15,23,42,0.55);
+            border:1px dashed rgba(135,206,235,0.45); display:flex; flex-direction:column; gap:10px;
+        }
+        #${ROOT_ID} .wg-select {
+            padding:3px 6px; border-radius:6px; font-size:12px;
+            background:rgba(15,23,42,0.85); color:#eee; border:1px solid rgba(135,206,235,0.5);
+        }
+    </style>
+
+    <div class="title" style="margin:6px 0;">
+        <strong>🔐 WireGuard 组网</strong>
+        <div style="display:inline-block;" id="collapse_wg_btn"></div>
+    </div>
+    <div class="collapse" id="collapse_kano_wg" data-name="close" style="height:0px;overflow:hidden;">
+        <div class="collapse_box">
+            <!-- 未安装部署向导 -->
+            <div id="wg_install_panel" style="display:none;margin-bottom:10px;">
+                <div class="wg-install-box">
+                    <div style="font-size:14px;">🚀 尚未在设备部署 WireGuard 运行时（<span class="wg-mono">/data/kano_wireguard</span>）</div>
+                    <div style="font-size:12px;opacity:.85;line-height:1.5;">
+                        支持内核态原生 WireGuard（如 U30 Air <span class="wg-mono">CONFIG_WIREGUARD=y</span> 零拷贝高速转发）与用户态 <span class="wg-mono">wireguard-go</span> 自动回退。<br>
+                        请选择以下任一方式部署离线包 <span class="wg-mono">kano_wireguard.zip</span>：
+                    </div>
+                    <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
+                        <button id="wg_upload_zip_btn" class="btn" style="background:#10b981;color:#fff;font-weight:bold;">📦 上传 kano_wireguard.zip 一键部署</button>
+                        <input id="wg_zip_file_input" type="file" accept=".zip" style="display:none;" />
+                    </div>
+                    <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-top:4px;">
+                        <input id="wg_download_url_input" type="text" value="https://github.com/XiaoLrrr/ufi-tools-wireguard/releases/download/v2.0.0/kano_wireguard.zip" placeholder="或填入 kano_wireguard.zip 直链 URL 在线下载安装" style="flex:1 1 240px;padding:6px 8px;font-size:12px;" />
+                        <button id="wg_url_install_btn" class="btn">🌐 URL 在线安装</button>
+                    </div>
+                </div>
+            </div>
+
+            <!-- 已安装主控区 -->
+            <div id="wg_main_panel" style="display:none;">
+                <!-- 实时状态条 -->
+                <div id="wg_status_bar" class="wg-bar"></div>
+
+                <!-- 按钮控制栏 -->
+                <div id="wg_action_box" class="wg-bar">
+                    <button id="wg_btn_start" class="btn">▶ 启动/重启</button>
+                    <button id="wg_btn_stop" class="btn">⏹ 停止</button>
+                    <button id="wg_btn_boot" class="btn">开机自启</button>
+                    <button id="wg_btn_hotspot" class="btn" title="允许连接随身WiFi热点的设备访问 WireGuard 隧道及出口">热点转发</button>
+                    <button id="wg_btn_sfp" class="btn" title="切换展锐硬件转发 /proc/net/sfp/enable，关闭后可避免 TUN 与转发丢包">硬件转发: --</button>
+                    <button id="wg_btn_wizard" class="btn">🔑 密钥/配对向导</button>
+                    <button id="wg_btn_import" class="btn">📂 导入 .conf</button>
+                    <input id="wg_import_file_input" type="file" accept=".conf,.txt" style="display:none;" />
+                    <button id="wg_btn_export" class="btn">💾 导出配置</button>
+                    <button id="wg_btn_settings" class="btn">⚙ 高级设置</button>
+                    <button id="wg_btn_diag" class="btn">🩺 网络诊断</button>
+                    <button id="wg_btn_upgrade" class="btn" title="上传新版 kano_wireguard.zip 覆盖更新程序（保留现有配置）">⬆ 更新包</button>
+                    <button id="wg_btn_uninstall" class="btn" style="background:rgba(239,68,68,0.65);">卸载</button>
+                </div>
+
+                <!-- 主体左右双栏 -->
+                <ul class="deviceList">
+                    <li style="padding:10px;">
+                        <div class="wg-grid">
+                            <!-- 左栏：配置文件 -->
+                            <div class="wg-col">
+                                <div class="wg-head">
+                                    <div class="wg-head-actions">
+                                        <span>📄 配置档案</span>
+                                        <select id="wg_profile_select" class="wg-select"></select>
+                                        <button id="wg_profile_new" class="wg-mini-btn">+新建</button>
+                                        <button id="wg_profile_del" class="wg-mini-btn">删除</button>
+                                    </div>
+                                    <div class="wg-head-actions">
+                                        <button id="wg_tpl_client" class="wg-mini-btn" title="填充客户端子网分流模板">分流模板</button>
+                                        <button id="wg_tpl_global" class="wg-mini-btn" title="填充客户端全局出口模板">全局模板</button>
+                                        <button id="wg_tpl_server" class="wg-mini-btn" title="填充 U30 Air 服务端模板">服务端模板</button>
+                                    </div>
+                                </div>
+                                <textarea id="wg_conf_editor" class="wg-editor" spellcheck="false" placeholder="在此粘贴标准 WireGuard .conf 配置..."></textarea>
+                                <div class="wg-head-actions" style="justify-content:flex-end;">
+                                    <button id="wg_btn_validate" class="wg-mini-btn">校验语法</button>
+                                    <button id="wg_btn_read_conf" class="wg-mini-btn">重新读取</button>
+                                    <button id="wg_btn_save_only" class="wg-mini-btn">仅保存</button>
+                                    <button id="wg_btn_save_restart" class="wg-mini-btn" style="background:var(--dark-btn-color-active);">保存并重启</button>
+                                </div>
+                            </div>
+
+                            <!-- 右栏：Peer 实时状态 / 日志 -->
+                            <div class="wg-col">
+                                <div class="wg-head">
+                                    <div class="wg-head-actions">
+                                        <button id="wg_tab_peers" class="wg-mini-btn" style="background:var(--dark-btn-color-active);">📡 节点状态</button>
+                                        <button id="wg_tab_log" class="wg-mini-btn">📜 运行日志</button>
+                                    </div>
+                                    <div class="wg-head-actions">
+                                        <button id="wg_btn_refresh_right" class="wg-mini-btn">刷新</button>
+                                        <button id="wg_btn_export_log" class="wg-mini-btn">导出日志</button>
+                                    </div>
+                                </div>
+                                <div id="wg_peers_view" class="wg-peers-box">
+                                    <div style="opacity:.7;font-size:12px;">等待读取节点状态...</div>
+                                </div>
+                                <textarea id="wg_log_view" class="wg-log" readonly spellcheck="false" style="display:none;"></textarea>
+                            </div>
+                        </div>
+                    </li>
+                </ul>
+            </div>
+        </div>
+    </div>
+</div>`;
+
+    anchor.insertAdjacentHTML('afterend', html);
+
+    const $ = (sel) => document.querySelector(`#${ROOT_ID} ${sel}`);
+    const installPanel = $('#wg_install_panel');
+    const mainPanel = $('#wg_main_panel');
+    const statusBar = $('#wg_status_bar');
+    const profileSelect = $('#wg_profile_select');
+    const confEditor = $('#wg_conf_editor');
+    const peersView = $('#wg_peers_view');
+    const logView = $('#wg_log_view');
+
+    // 支持编辑器内按 Tab 缩进
+    confEditor.addEventListener('keydown', (e) => {
+        if (e.key === 'Tab') {
+            e.preventDefault();
+            const s = confEditor.selectionStart;
+            const end = confEditor.selectionEnd;
+            confEditor.value = confEditor.value.slice(0, s) + '    ' + confEditor.value.slice(end);
+            confEditor.selectionStart = confEditor.selectionEnd = s + 4;
+        }
+    });
 
     const loadProfiles = async () => {
-        const sel = document.getElementById('KANO_WG_PROFILE_SEL');
-        if (!sel) return;
-        const [listRes, pathRes] = await Promise.all([
-            runShellWithRoot(`${SVC} list_profiles`, 8000),
-            runShellWithRoot(`${SVC} active_conf_path`, 8000),
-        ]);
-        if (pathRes && pathRes.success && pathRes.content) {
-            currentConfPath = pathRes.content.trim();
+        const res = await runShellWithRoot(`${SVC} list_profiles`, 8000);
+        if (res.success && res.content) {
+            try {
+                const parsed = JSON.parse(res.content.trim());
+                state.activeProfile = parsed.active || 'wg0';
+                state.profiles = Array.isArray(parsed.profiles) && parsed.profiles.length ? parsed.profiles : ['wg0'];
+            } catch { }
         }
-        const names = (listRes?.content || 'wg0').split('\n').map(s => s.trim()).filter(Boolean);
-        const activeName = currentState?.active_profile || 'wg0';
-        sel.innerHTML = names.map(n => `<option value="${escapeHtml(n)}" ${n === activeName ? 'selected' : ''}>${escapeHtml(n)}.conf</option>`).join('');
+        profileSelect.innerHTML = state.profiles
+            .map(p => `<option value="${esc(p)}" ${p === state.activeProfile ? 'selected' : ''}>${esc(p)}.conf</option>`)
+            .join('');
     };
 
-    const loadConfigText = async () => {
-        const ta = document.getElementById('KANO_WG_CONF_EDITOR');
-        if (!ta) return;
-        const pathRes = await runShellWithRoot(`${SVC} active_conf_path`, 8000);
-        if (pathRes && pathRes.success && pathRes.content) {
-            currentConfPath = pathRes.content.trim();
-        }
-        const res = await runShellWithRoot(`timeout 3s cat '${currentConfPath}' 2>/dev/null || true`, 8000);
-        if (res && res.success) {
-            ta.value = res.content || '';
+    const loadActiveConf = async () => {
+        const p = state.activeProfile || 'wg0';
+        const res = await runShellWithRoot(`timeout 3s awk '{print}' "${CONF_DIR}/${p}.conf" 2>/dev/null || echo ""`, 6000);
+        if (res.success) {
+            confEditor.value = res.content || '';
         }
     };
 
-    const saveSettingsPatch = async (patch) => {
-        const res = await runShellWithRoot(`cat ${MODULE_DIR}/settings.conf 2>/dev/null || true`, 8000);
-        let text = (res && res.content) ? res.content : '';
-        Object.entries(patch).forEach(([key, val]) => {
-            const line = `${key}="${String(val).replace(/"/g, '')}"`;
-            const re = new RegExp(`^${key}=.*$`, 'm');
-            if (re.test(text)) {
-                text = text.replace(re, line);
-            } else {
-                text = text.trimEnd() + `\n${line}\n`;
-            }
+    const loadLog = async (force = false) => {
+        const res = await runShellWithRoot(`timeout 3s tail -n 80 "${LOG_FILE}" 2>/dev/null || echo "暂无日志"`, 6000);
+        if (!res.success) return;
+        const txt = String(res.content || '暂无日志')
+            .replace(/(PrivateKey\s*=\s*)(\S+)/gi, '$1***')
+            .replace(/(PresharedKey\s*=\s*)(\S+)/gi, '$1***');
+        if (!force && txt === state.lastLogText) return;
+        state.lastLogText = txt;
+        logView.value = txt;
+        logView.scrollTop = logView.scrollHeight;
+    };
+
+    const renderStatusAndPeers = (data) => {
+        const wg = data?.wg || {};
+        const meta = data?.meta || {};
+        const probe = data?.probe || {};
+
+        state.running = !!wg.running;
+        state.bootEnabled = !!meta.boot_enabled;
+        state.hotspotEnabled = !!meta.hotspot_enabled;
+        state.sfpState = meta.sfp_state || 'unknown';
+        state.lastStatus = data;
+
+        const modeLabel = wg.mode === 'kernel' ? '⚡ 内核态' : (wg.mode === 'userspace' ? '🧸 用户态' : (probe.kernel_wireguard ? '⚡ 支持内核态' : '🧸 用户态'));
+        const addrs = (wg.addresses && wg.addresses.length) ? wg.addresses.join(', ') : '-';
+        const sfpChipClass = state.sfpState === '1' && state.running ? 'wg-chip wg-chip-warn' : 'wg-chip';
+        const sfpText = state.sfpState === '0' ? 'SFP: 已关闭' : (state.sfpState === '1' ? '⚠ SFP: 开启(建议关)' : 'SFP: N/A');
+
+        statusBar.innerHTML = `
+            <span class="wg-chip ${state.running ? 'wg-chip-ok' : 'wg-chip-off'}">${state.running ? '🟢 运行中' : '🔴 已停止'}</span>
+            <span class="wg-chip wg-chip-info">${modeLabel}</span>
+            <span class="wg-chip">配置: ${esc(meta.active_profile || state.activeProfile)}</span>
+            <span class="wg-chip wg-mono">IP: ${esc(addrs)}</span>
+            ${wg.listen_port ? `<span class="wg-chip wg-mono">UDP:${wg.listen_port}</span>` : ''}
+            <span class="wg-chip">↓ ${fmtBytes(wg.total_rx_bytes || 0)} / ↑ ${fmtBytes(wg.total_tx_bytes || 0)}</span>
+            <span class="${sfpChipClass}">${sfpText}</span>
+            ${meta.ddns_watch_running ? `<span class="wg-chip wg-chip-info">DDNS保活中</span>` : ''}
+        `;
+
+        // 同步按钮高亮
+        const bootBtn = $('#wg_btn_boot');
+        bootBtn.style.background = state.bootEnabled ? 'var(--dark-btn-color-active)' : '';
+        bootBtn.textContent = state.bootEnabled ? '已开自启' : '开机自启';
+
+        const hsBtn = $('#wg_btn_hotspot');
+        hsBtn.style.background = state.hotspotEnabled ? 'var(--dark-btn-color-active)' : '';
+        hsBtn.textContent = state.hotspotEnabled ? '热点转发:开' : '热点转发';
+
+        const sfpBtn = $('#wg_btn_sfp');
+        if (state.sfpState === 'unsupported' || state.sfpState === 'unknown') {
+            sfpBtn.style.display = 'none';
+        } else {
+            sfpBtn.style.display = '';
+            sfpBtn.textContent = state.sfpState === '0' ? '硬件转发:已关' : '硬件转发:开启';
+            sfpBtn.style.background = state.sfpState === '0' ? 'var(--dark-btn-color-active)' : '';
+        }
+
+        // 渲染右侧 Peer 卡片
+        if (!state.running) {
+            peersView.innerHTML = `
+                <div style="padding:12px;font-size:12px;opacity:.85;line-height:1.6;">
+                    <div>WireGuard 隧道当前未启动。</div>
+                    <div style="margin-top:6px;">内核检测：<b>${probe.kernel_wireguard ? '原生支持 CONFIG_WIREGUARD（推荐内核态）' : '内核未内置（自动走 wireguard-go 用户态）'}</b></div>
+                    <div>WAN 路由表：<span class="wg-mono">${esc(meta.wan_table || '-')}</span> ｜ LAN 接口：<span class="wg-mono">${esc(meta.lan_iface || '-')}</span></div>
+                    <div style="margin-top:6px;opacity:.8;">请在左侧编辑或导入 <b>.conf</b> 配置后点击「保存并重启」。</div>
+                </div>`;
+            return;
+        }
+
+        const peers = Array.isArray(wg.peers) ? wg.peers : [];
+        let headHtml = '';
+        if (wg.public_key) {
+            headHtml = `
+                <div class="wg-peer-card" style="background:rgba(56,189,248,0.12);border-color:rgba(56,189,248,0.35);">
+                    <div class="wg-peer-row">
+                        <span>🔑 本机公钥（点击复制）</span>
+                        <span class="wg-mono" style="cursor:pointer;text-decoration:underline;" data-copy="${esc(wg.public_key)}">${esc(wg.public_key)}</span>
+                    </div>
+                    <div style="font-size:11px;opacity:.8;margin-top:3px;">
+                        接口: ${esc(wg.iface || 'wg0')} ｜ MTU: ${wg.mtu || '-'} ｜ FwMark: ${wg.fwmark || 0} ｜ 在线节点: ${wg.online_peers || 0}/${wg.total_peers || peers.length}
+                    </div>
+                </div>`;
+        }
+
+        if (!peers.length) {
+            peersView.innerHTML = headHtml + `<div style="opacity:.75;font-size:12px;padding:8px;">当前配置中暂无 [Peer] 节点。</div>`;
+        } else {
+            const cards = peers.map((p, idx) => {
+                const dot = p.online ? '🟢' : (p.last_handshake_unix > 0 ? '🟡' : '⚪');
+                const shortKey = p.public_key ? `${p.public_key.slice(0, 12)}...${p.public_key.slice(-6)}` : '-';
+                return `
+                    <div class="wg-peer-card">
+                        <div class="wg-peer-row">
+                            <span>${dot} <b>Peer #${idx + 1}</b> ${p.has_preshared_key ? '<span style="font-size:11px;opacity:.75;">[PSK]</span>' : ''}</span>
+                            <span class="wg-mono" style="cursor:pointer;opacity:.9;" title="点击复制完整公钥" data-copy="${esc(p.public_key)}">${esc(shortKey)}</span>
+                        </div>
+                        <div class="wg-mono" style="margin-top:4px;opacity:.9;">Endpoint: ${esc(p.endpoint || '等待对端连入')}</div>
+                        <div class="wg-mono" style="opacity:.85;">AllowedIPs: ${esc((p.allowed_ips || []).join(', ') || '-')}</div>
+                        <div class="wg-peer-row" style="margin-top:4px;font-size:11.5px;opacity:.9;">
+                            <span>握手: ${esc(fmtAgo(p.last_handshake_ago_s, p.last_handshake_unix))}</span>
+                            <span>↓ ${fmtBytes(p.rx_bytes)} ｜ ↑ ${fmtBytes(p.tx_bytes)}</span>
+                        </div>
+                    </div>`;
+            }).join('');
+            peersView.innerHTML = headHtml + cards;
+        }
+
+        peersView.querySelectorAll('[data-copy]').forEach(el => {
+            el.onclick = () => copyToClipboard(el.getAttribute('data-copy') || '');
         });
-        await uploadTextFileToDevice(text, 'settings.conf', `${MODULE_DIR}/settings.conf`, '644');
     };
 
-    const renderStatusBar = (st) => {
-        const bar = document.getElementById('KANO_WG_STATUS_BAR');
-        if (!bar || !st) return;
-        const wg = st.wg || {};
-        const running = !!wg.running;
-        const modeMap = {
-            kernel: '⚡ 内核原生',
-            userspace: '🧸 用户态 TUN',
-            stopped: '已停止',
-        };
-        const routeMap = {
-            auto: '跟随配置',
-            subnet: '仅内网分流',
-            global: '全局出口',
-        };
-        const ips = (wg.addresses && wg.addresses.length) ? wg.addresses.join(', ') : '-';
-        const sfpWarn = (st.sfp_enable === '1' && running)
-            ? `<span class="kwg-badge kwg-warn">⚠ SFP硬件转发=1(建议关闭)</span>`
-            : `<span class="kwg-badge">SFP: ${escapeHtml(st.sfp_enable)}</span>`;
-
-        bar.innerHTML = `
-            <span class="kwg-badge ${running ? 'kwg-ok' : 'kwg-off'}">${running ? '🟢 运行中' : '🔴 已停止'}</span>
-            <span class="kwg-badge">${modeMap[wg.mode] || escapeHtml(wg.mode || '未知')}</span>
-            <span class="kwg-badge">路由: ${routeMap[st.route_mode] || escapeHtml(st.route_mode)}</span>
-            <span class="kwg-badge">IP: ${escapeHtml(ips)}</span>
-            <span class="kwg-badge">WAN: ${escapeHtml(st.wan_table || '-')} / LAN: ${escapeHtml(st.ap_iface || '-')}</span>
-            ${sfpWarn}
-            <span class="kwg-badge">↓ ${formatBytes(wg.total_rx_bytes)} / ↑ ${formatBytes(wg.total_tx_bytes)}</span>
-        `;
-
-        // Sync toggle buttons & quick settings UI
-        const natBtn = document.getElementById('KANO_WG_BTN_NAT');
-        if (natBtn) natBtn.style.background = st.hotspot_enabled ? 'var(--dark-btn-color-active)' : '';
-
-        const bootBtn = document.getElementById('KANO_WG_BTN_BOOT');
-        if (bootBtn) {
-            bootBtn.style.background = st.boot_enabled ? 'var(--dark-btn-color-active)' : '';
-            bootBtn.textContent = st.boot_enabled ? '已开启自启' : '开机自启';
-        }
-
-        const sfpBtn = document.getElementById('KANO_WG_BTN_SFP');
-        if (sfpBtn) {
-            sfpBtn.textContent = st.sfp_enable === '0' ? 'SFP已关' : '关闭SFP';
-            sfpBtn.style.background = st.sfp_enable === '0' ? 'var(--dark-btn-color-active)' : '';
-        }
-
-        const rmSel = document.getElementById('KANO_WG_ROUTE_MODE');
-        if (rmSel && document.activeElement !== rmSel) rmSel.value = st.route_mode || 'auto';
-
-        const snatChk = document.getElementById('KANO_WG_OPT_SNAT');
-        if (snatChk) snatChk.checked = !!st.snat_enabled;
-
-        const ddnsChk = document.getElementById('KANO_WG_OPT_DDNS');
-        if (ddnsChk) ddnsChk.checked = !!st.ddns_watch;
-
-        const prefSel = document.getElementById('KANO_WG_OPT_PREFER');
-        if (prefSel && document.activeElement !== prefSel) prefSel.value = st.endpoint_prefer || 'auto';
-
-        const subInput = document.getElementById('KANO_WG_OPT_SUBNETS');
-        if (subInput && document.activeElement !== subInput) subInput.value = st.subnet_cidrs || '';
-    };
-
-    const renderPeers = (st) => {
-        const box = document.getElementById('KANO_WG_PEERS_VIEW');
-        if (!box) return;
-        const wg = st?.wg || {};
-        const peers = wg.peers || [];
-        if (!wg.running) {
-            box.innerHTML = `<div class="kwg-empty">WireGuard 当前未启动。在左侧填入 OpenWrt 客户端配置并点击「保存并重启」或「启动/重启」。</div>`;
-            return;
-        }
-        if (peers.length === 0) {
-            box.innerHTML = `<div class="kwg-empty">接口已启动，但尚未配置任何 [Peer]。</div>`;
-            return;
-        }
-        box.innerHTML = peers.map((p, idx) => {
-            const dot = p.connected ? '🟢' : (p.last_handshake_ago_sec >= 0 ? '🟠' : '⚪');
-            const hsColor = p.connected ? '#4ade80' : (p.last_handshake_ago_sec >= 0 ? '#fbbf24' : '#9ca3af');
-            return `
-                <div class="kwg-peer-card">
-                    <div class="kwg-peer-head">
-                        <span>${dot} <strong>Peer #${idx + 1}</strong> <code>${escapeHtml(shortKey(p.public_key))}</code></span>
-                        <span style="color:${hsColor};font-size:12px;">握手: ${escapeHtml(formatAgo(p.last_handshake_ago_sec))}</span>
-                    </div>
-                    <div class="kwg-peer-row"><span>对端地址:</span><code>${escapeHtml(p.endpoint || '(待连接)')}</code></div>
-                    <div class="kwg-peer-row"><span>路由网段:</span><code>${escapeHtml((p.allowed_ips || []).join(', ') || '-')}</code></div>
-                    <div class="kwg-peer-row">
-                        <span>流量统计:</span>
-                        <span>↓ ${formatBytes(p.rx_bytes)} &nbsp;|&nbsp; ↑ ${formatBytes(p.tx_bytes)} ${p.keepalive_sec ? `&nbsp;|&nbsp; 心跳 ${p.keepalive_sec}s` : ''} ${p.preshared_key_set ? '&nbsp;|&nbsp; 🔐PSK' : ''}</span>
-                    </div>
-                </div>
-            `;
-        }).join('');
-    };
-
-    const refreshLog = async () => {
-        const logEl = document.getElementById('KANO_WG_LOG_VIEW');
-        if (!logEl) return;
-        const res = await runShellWithRoot(`tail -n 80 ${MODULE_DIR}/wireguard.log 2>/dev/null || echo "(暂无日志)"`, 8000);
-        const safe = (res?.content || '').replace(/(PrivateKey|PresharedKey)\s*=\s*\S+/gi, '$1 = ***REDACTED***');
-        if (logEl.value !== safe) {
-            logEl.value = safe;
-            logEl.scrollTop = logEl.scrollHeight;
-        }
-    };
-
-    const pollOnce = async () => {
-        try {
-            const res = await runShellWithRoot(`${SVC} status_json`, 10000);
-            if (res && res.success && res.content) {
-                const startIdx = res.content.indexOf('{');
-                if (startIdx >= 0) {
-                    currentState = JSON.parse(res.content.slice(startIdx));
-                    renderStatusBar(currentState);
-                    if (activeTab === 'peers') {
-                        renderPeers(currentState);
-                    }
-                }
+    const refreshStatus = async () => {
+        if (!state.installed) return;
+        const res = await runShellWithRoot(`${SVC} status_json`, 8000);
+        if (res.success && res.content) {
+            try {
+                const data = JSON.parse(res.content.trim());
+                renderStatusAndPeers(data);
+            } catch (e) {
+                console.warn('[WireGuard] status_json parse failed:', e, res.content);
             }
-            if (activeTab === 'log') {
-                await refreshLog();
-            }
-        } catch (e) {
-            console.warn('[WG poll]', e);
+        }
+        if (state.rightTab === 'log') {
+            await loadLog();
         }
     };
 
-    const startPolling = () => {
-        stopPolling();
-        pollOnce();
-        pollTimer = setInterval(pollOnce, 3000);
-    };
-
+    // 防重入安全轮询：仅在面板展开且页面可见时运行，杜绝并发堆积
     const stopPolling = () => {
-        if (pollTimer) {
-            clearInterval(pollTimer);
-            pollTimer = null;
+        if (state.pollTimer) {
+            clearTimeout(state.pollTimer);
+            state.pollTimer = null;
         }
     };
 
-    const refreshAll = async (reloadConf = false) => {
-        const installed = await checkInstalled();
-        const installBox = document.getElementById('KANO_WG_INSTALL_BOX');
-        const mainBox = document.getElementById('KANO_WG_MAIN_BOX');
-        if (!installBox || !mainBox) return;
-
-        if (!installed) {
-            installBox.style.display = 'block';
-            mainBox.style.display = 'none';
-            stopPolling();
-            return;
-        }
-        installBox.style.display = 'none';
-        mainBox.style.display = 'block';
-        await pollOnce();
-        await loadProfiles();
-        if (reloadConf) await loadConfigText();
-    };
-
-    const openKeygenModal = async () => {
-        if (!(await checkRoot())) return toast('请先开启高级功能', 'red');
-        const res = await runShellWithRoot(`${SVC} genkeypair`, 10000);
-        let kp;
-        try {
-            kp = JSON.parse(res.content.slice(res.content.indexOf('{')));
-        } catch {
-            return toast('生成密钥失败，请确认已完成安装', 'red');
-        }
-        const openwrtSnippet = `# 在 OpenWrt LuCI -> 网络 -> 接口 -> WireGuard -> Peers 添加此设备：
-公钥 (Public Key): ${kp.public_key}
-预共享密钥 (Preshared Key, 可选): ${kp.preshared_key}
-允许的 IP (Allowed IPs):
-  - 默认热点 SNAT 模式填: 10.66.0.2/32
-  - 如需 OpenWrt 反向访问 U30 Air 热点设备 (关 SNAT): 10.66.0.2/32, 192.168.0.0/24`;
-
-        const html = `
-            <div style="font-size:12px;line-height:1.6;">
-                <div style="margin-bottom:6px;"><strong>本机私钥 (PrivateKey)</strong>：</div>
-                <input id="KANO_WG_KG_PRIV" readonly value="${escapeHtml(kp.private_key)}" style="width:100%;padding:5px;margin-bottom:8px;font-family:monospace;font-size:12px;box-sizing:border-box;">
-                <div style="margin-bottom:6px;"><strong>本机公钥 (PublicKey，填到 OpenWrt Peer)</strong>：</div>
-                <input id="KANO_WG_KG_PUB" readonly value="${escapeHtml(kp.public_key)}" style="width:100%;padding:5px;margin-bottom:8px;font-family:monospace;font-size:12px;box-sizing:border-box;">
-                <div style="margin-bottom:6px;"><strong>预共享密钥 (PresharedKey，可选)</strong>：</div>
-                <input id="KANO_WG_KG_PSK" readonly value="${escapeHtml(kp.preshared_key)}" style="width:100%;padding:5px;margin-bottom:8px;font-family:monospace;font-size:12px;box-sizing:border-box;">
-                <div style="margin-bottom:4px;"><strong>OpenWrt 对端配置参考</strong>：</div>
-                <textarea readonly style="width:100%;height:110px;padding:6px;font-family:monospace;font-size:11px;box-sizing:border-box;">${escapeHtml(openwrtSnippet)}</textarea>
-            </div>
-        `;
-        if (typeof createModal === 'function') {
-            createModal({
-                name: 'kano_wg_keygen_modal',
-                isMask: true,
-                title: '🔑 WireGuard 密钥生成 & OpenWrt 对端参考',
-                maxWidth: '560px',
-                content: html,
-                confirmBtnText: '填入当前配置 PrivateKey',
-                closeBtnText: '关闭',
-                onConfirm: () => {
-                    const ta = document.getElementById('KANO_WG_CONF_EDITOR');
-                    if (ta) {
-                        if (/^PrivateKey\s*=.*/m.test(ta.value)) {
-                            ta.value = ta.value.replace(/^PrivateKey\s*=.*/m, `PrivateKey = ${kp.private_key}`);
-                        } else {
-                            ta.value = `[Interface]\nPrivateKey = ${kp.private_key}\n` + ta.value;
-                        }
-                        toast('已替换左侧配置中的 PrivateKey（记得点击保存并重启）', 'green', 4500);
-                    }
-                    const m = document.getElementById('kano_wg_keygen_modal');
-                    if (m) m.remove();
-                },
-                onClose: () => {
-                    const m = document.getElementById('kano_wg_keygen_modal');
-                    if (m) m.remove();
-                },
-            });
-            const m = document.getElementById('kano_wg_keygen_modal');
-            if (m) m.style.display = 'flex';
-        } else {
-            prompt('已生成私钥/公钥 (复制保存):', `PrivateKey=${kp.private_key}\nPublicKey=${kp.public_key}`);
-        }
-    };
-
-    const openDiagModal = async () => {
-        if (!(await checkRoot())) return toast('请先开启高级功能', 'red');
-        toast('正在采集网络与内核诊断信息...', 'blue', 2500);
-        const diagRes = await runShellWithRoot(`${SVC} diag`, 15000);
-        const content = `
-            <div style="display:flex;gap:6px;margin-bottom:8px;">
-                <input id="KANO_WG_PING_TARGET" placeholder="输入 OpenWrt 隧道IP或内网IP，如 10.66.0.1 或 192.168.1.1" style="flex:1;padding:6px;font-size:12px;">
-                <button id="KANO_WG_PING_RUN" type="button" style="margin:0;padding:4px 12px;">Ping 测试</button>
-            </div>
-            <pre id="KANO_WG_DIAG_OUT" style="max-height:360px;overflow:auto;padding:8px;background:rgba(0,0,0,0.35);border-radius:6px;font-size:11px;white-space:pre-wrap;word-break:break-all;margin:0;">${escapeHtml(diagRes?.content || '无输出')}</pre>
-        `;
-        if (typeof createModal === 'function') {
-            const old = document.getElementById('kano_wg_diag_modal');
-            if (old) old.remove();
-            createModal({
-                name: 'kano_wg_diag_modal',
-                isMask: true,
-                title: '🩺 WireGuard 网络与路由诊断',
-                maxWidth: '680px',
-                content,
-                showConfirm: false,
-                closeBtnText: '关闭',
-                onClose: () => {
-                    const m = document.getElementById('kano_wg_diag_modal');
-                    if (m) m.remove();
-                },
-            });
-            const m = document.getElementById('kano_wg_diag_modal');
-            if (m) m.style.display = 'flex';
-            const pingBtn = document.getElementById('KANO_WG_PING_RUN');
-            if (pingBtn) {
-                pingBtn.onclick = async () => {
-                    const target = (document.getElementById('KANO_WG_PING_TARGET')?.value || '').trim().replace(/[^A-Za-z0-9.:_-]/g, '');
-                    if (!target) return toast('请输入测试目标 IP', 'orange');
-                    const outEl = document.getElementById('KANO_WG_DIAG_OUT');
-                    if (outEl) outEl.textContent = `正在 ping ${target} ...`;
-                    const pr = await runShellWithRoot(`${SVC} ping '${target}'`, 20000);
-                    if (outEl) outEl.textContent = pr?.content || '无输出';
-                };
+    const scheduleNextPoll = () => {
+        stopPolling();
+        if (state.destroyed || !state.installed) return;
+        const col = document.querySelector('#collapse_kano_wg');
+        if (!col || col.dataset.name !== 'open') return;
+        state.pollTimer = setTimeout(async () => {
+            if (state.destroyed || document.hidden || state.pollingInFlight) {
+                scheduleNextPoll();
+                return;
             }
+            state.pollingInFlight = true;
+            try {
+                await refreshStatus();
+            } finally {
+                state.pollingInFlight = false;
+                scheduleNextPoll();
+            }
+        }, 3000);
+    };
+
+    const refreshInstallState = async () => {
+        const installed = await isInstalled();
+        state.installed = installed;
+        installPanel.style.display = installed ? 'none' : '';
+        mainPanel.style.display = installed ? '' : 'none';
+        if (installed) {
+            await loadProfiles();
+            await Promise.all([loadActiveConf(), refreshStatus()]);
+            scheduleNextPoll();
         } else {
-            alert(diagRes?.content || '');
+            stopPolling();
         }
     };
 
-    const TEMPLATES = {
-        openwrt_subnet: `# OpenWrt WireGuard 客户端 - 仅内网分流模式
-[Interface]
-PrivateKey = REPLACE_WITH_CLIENT_PRIVATE_KEY
-Address = 10.66.0.2/24
-MTU = 1420
+    // ===== 离线包上传部署 / 更新 =====
+    const zipInput = $('#wg_zip_file_input');
+    const triggerZipUpload = async () => {
+        if (!(await requireRoot())) return;
+        if (isWeakToken()) {
+            toast('提示：检测到当前使用弱口令，建议尽快在「更改口令」中修改为强口令。', 'orange', 5000);
+        }
+        zipInput.click();
+    };
+    $('#wg_upload_zip_btn').onclick = triggerZipUpload;
+    $('#wg_btn_upgrade').onclick = triggerZipUpload;
 
-[Peer]
-PublicKey = REPLACE_WITH_OPENWRT_SERVER_PUBLIC_KEY
-# PresharedKey =
-Endpoint = your-openwrt-ddns.example.com:51820
-# 仅路由 WireGuard 隧道段与 OpenWrt LAN 网段
-AllowedIPs = 10.66.0.0/24, 192.168.1.0/24
-PersistentKeepalive = 25
-`,
-        openwrt_global: `# OpenWrt WireGuard 客户端 - 全局出口模式 (也可随时在面板切回子网分流)
-[Interface]
-PrivateKey = REPLACE_WITH_CLIENT_PRIVATE_KEY
-Address = 10.66.0.2/24
-MTU = 1420
-
-[Peer]
-PublicKey = REPLACE_WITH_OPENWRT_SERVER_PUBLIC_KEY
-# PresharedKey =
-Endpoint = your-openwrt-ddns.example.com:51820
-AllowedIPs = 0.0.0.0/0
-PersistentKeepalive = 25
-`,
+    zipInput.onchange = async (e) => {
+        const file = e.target.files?.[0];
+        zipInput.value = '';
+        if (!file) return;
+        try {
+            toast(`正在上传 ${file.name} (${fmtBytes(file.size)})...`, '', 8000);
+            const tmpZip = '/data/kano_wireguard_pkg.zip';
+            await uploadBinaryFileToDevice(file, tmpZip);
+            const probeOut = await installFromZipOnDevice(tmpZip);
+            toast('WireGuard 组件部署成功！', 'green', 4000);
+            console.log('[WireGuard probe]', probeOut);
+            await refreshInstallState();
+        } catch (err) {
+            toast(`部署失败：${err.message || err}`, 'red', 7000);
+        }
     };
 
-    const mount = async () => {
-        let container = null;
-        for (let i = 0; i < 60; i++) {
-            container = document.querySelector('.functions-container');
-            if (container) break;
-            await new Promise(r => setTimeout(r, 200));
+    // ===== URL 在线下载安装（异步轮询防 100s 超时）=====
+    $('#wg_url_install_btn').onclick = async () => {
+        if (!(await requireRoot())) return;
+        const url = ($('#wg_download_url_input').value || '').trim();
+        if (!/^https?:\/\//i.test(url)) {
+            return toast('请输入以 http:// 或 https:// 开头的 zip 下载直链', 'red');
         }
-        if (!container) return;
+        const safeUrl = url.replace(/'/g, '');
+        const dlLog = '/data/wg_download.log';
+        const tmpZip = '/data/kano_wireguard_pkg.zip';
+        await runShellWithRoot(`rm -f "${dlLog}" "${tmpZip}"`);
+        const startDl = await runShellWithRoot(
+            `nohup sh -c '"${CURL_BIN}" -fSL "${safeUrl}" -o "${tmpZip}" && echo "WG_DL_OK" || echo "WG_DL_FAIL"' > "${dlLog}" 2>&1 &`,
+            8000
+        );
+        if (!startDl.success) return toast('启动下载任务失败', 'red');
 
-        container.insertAdjacentHTML('afterend', `
-            <div id="${PLUGIN_ID}" style="width:100%;margin-top:10px;">
-                <style>
-                    #${PLUGIN_ID} .kwg-status-bar { display:flex; flex-wrap:wrap; gap:6px; margin-bottom:10px; }
-                    #${PLUGIN_ID} .kwg-badge { font-size:12px; padding:3px 8px; border-radius:6px; background:rgba(255,255,255,0.08); }
-                    #${PLUGIN_ID} .kwg-ok { background:rgba(34,197,94,0.22); color:#4ade80; }
-                    #${PLUGIN_ID} .kwg-off { background:rgba(239,68,68,0.22); color:#f87171; }
-                    #${PLUGIN_ID} .kwg-warn { background:rgba(245,158,11,0.25); color:#fbbf24; }
-                    #${PLUGIN_ID} .kwg-actions { display:flex; flex-wrap:wrap; gap:8px; margin-bottom:10px; align-items:center; }
-                    #${PLUGIN_ID} .kwg-grid { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
-                    @media (max-width: 820px) { #${PLUGIN_ID} .kwg-grid { grid-template-columns:1fr; } }
-                    #${PLUGIN_ID} .kwg-card { padding:10px; border-radius:10px; background:rgba(255,255,255,0.04); }
-                    #${PLUGIN_ID} .kwg-subbar { display:flex; flex-wrap:wrap; gap:6px; align-items:center; justify-content:space-between; margin-bottom:8px; font-size:12px; }
-                    #${PLUGIN_ID} .kwg-opt-row { display:flex; flex-wrap:wrap; gap:10px; align-items:center; margin-bottom:8px; padding:8px; border-radius:8px; background:rgba(255,255,255,0.05); font-size:12px; }
-                    #${PLUGIN_ID} textarea.kwg-mono { width:100%; height:310px; font-family:monospace; font-size:12px !important; line-height:1.45; border:1px solid rgba(255,255,255,0.12); border-radius:8px; padding:8px; box-sizing:border-box; white-space:pre; background:rgba(0,0,0,0.22); color:inherit; resize:vertical; }
-                    #${PLUGIN_ID} .kwg-peer-card { padding:8px 10px; margin-bottom:8px; border-radius:8px; background:rgba(0,0,0,0.22); border:1px solid rgba(255,255,255,0.08); font-size:12px; }
-                    #${PLUGIN_ID} .kwg-peer-head { display:flex; justify-content:space-between; align-items:center; margin-bottom:6px; gap:6px; flex-wrap:wrap; }
-                    #${PLUGIN_ID} .kwg-peer-row { display:flex; gap:6px; margin:3px 0; flex-wrap:wrap; opacity:0.9; }
-                    #${PLUGIN_ID} .kwg-empty { padding:24px 12px; text-align:center; opacity:0.7; font-size:13px; }
-                    #${PLUGIN_ID} .kwg-small-btn { margin:0 !important; padding:3px 8px !important; font-size:12px !important; }
-                </style>
-                <div class="title" style="margin:6px 0;">
-                    <strong>WireGuard 组网 (OpenWrt 客户端)</strong>
-                    <div style="display:inline-block;" id="collapse_kano_wg_btn"></div>
-                </div>
-                <div class="collapse" id="collapse_kano_wg" data-name="close" style="height:0px;overflow:hidden;">
-                    <div class="collapse_box">
-                        <!-- 未安装视图 -->
-                        <div id="KANO_WG_INSTALL_BOX" style="display:none;padding:12px;">
-                            <div style="margin-bottom:10px;font-size:13px;opacity:0.9;">
-                                WireGuard 后端运行时尚未部署到 <code>/data/kano_wireguard</code>。支持 <strong>GitHub 在线安装</strong> 或 <strong>直接上传本地离线包 <code>kano_wireguard.zip</code></strong>：
-                            </div>
-                            <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;align-items:center;">
-                                <input id="KANO_WG_ZIP_URL" value="${DEFAULT_ZIP_URL}" style="flex:1;min-width:260px;padding:6px 8px;border-radius:6px;border:1px solid rgba(255,255,255,0.2);background:rgba(0,0,0,0.25);color:inherit;font-size:12px;">
-                                <button id="KANO_WG_BTN_MIRROR" type="button" class="kwg-small-btn">切换 GitHub 镜像加速</button>
-                                <button id="KANO_WG_BTN_ONLINE_INSTALL" type="button" style="margin:0;background:#16a34a;color:#fff;">🚀 在线一键安装</button>
-                            </div>
-                            <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
-                                <input id="KANO_WG_ZIP_FILE" type="file" accept=".zip" style="display:none;">
-                                <button id="KANO_WG_BTN_OFFLINE_INSTALL" type="button" style="margin:0;background:#2563eb;color:#fff;">📦 上传离线包 kano_wireguard.zip 部署</button>
-                                <span style="font-size:12px;opacity:0.75;">(无需公网或网盘，经 UFI-TOOLS 本地直传设备解压)</span>
-                            </div>
-                        </div>
+        const { el, close } = createFixedToast('wg_dl_toast', `<pre style="white-space:pre-wrap;min-width:260px;">正在后台下载安装包...</pre>`);
+        let tries = 0;
+        const timer = setInterval(async () => {
+            tries++;
+            const r = await runShellWithRoot(`tail -n 6 "${dlLog}" 2>/dev/null || echo ""`, 5000);
+            const txt = r.content || '';
+            if (el) el.innerHTML = `<pre style="white-space:pre-wrap;min-width:260px;">${esc(txt || '下载中...')}</pre>`;
+            if (txt.includes('WG_DL_OK')) {
+                clearInterval(timer);
+                close();
+                await runShellWithRoot(`rm -f "${dlLog}"`);
+                try {
+                    await installFromZipOnDevice(tmpZip);
+                    toast('WireGuard 在线安装成功！', 'green', 5000);
+                    await refreshInstallState();
+                } catch (err) {
+                    toast(`安装失败：${err.message || err}`, 'red', 7000);
+                }
+            } else if (txt.includes('WG_DL_FAIL') || tries >= 180) {
+                clearInterval(timer);
+                close();
+                await runShellWithRoot(`rm -f "${dlLog}" "${tmpZip}"`);
+                toast(tries >= 180 ? '下载超时' : '下载失败，请检查链接或网络', 'red', 6000);
+            }
+        }, 1500);
+    };
 
-                        <!-- 已安装主控视图 -->
-                        <div id="KANO_WG_MAIN_BOX" style="display:none;">
-                            <div id="KANO_WG_STATUS_BAR" class="kwg-status-bar"></div>
+    // ===== 启停、自启、热点转发、SFP =====
+    $('#wg_btn_start').onclick = async () => {
+        if (!(await requireRoot())) return;
+        toast('正在启动/重启 WireGuard...', '', 4000);
+        const res = await runShellWithRoot(`${SVC} restart`, 30000);
+        if (!res.success || String(res.content || '').includes('失败')) {
+            toast(`启动失败：${esc(res.content || '请查看运行日志')}`, 'red', 7000);
+        } else {
+            toast(esc(res.content || 'WireGuard 已启动'), 'green', 4000);
+        }
+        await refreshStatus();
+        await loadLog(true);
+    };
 
-                            <div class="kwg-actions">
-                                <button id="KANO_WG_BTN_START" type="button" style="margin:0;">启动 / 重启</button>
-                                <button id="KANO_WG_BTN_STOP" type="button" style="margin:0;">停止</button>
-                                <button id="KANO_WG_BTN_NAT" type="button" style="margin:0;" title="允许连接本机热点的设备共享 WireGuard 隧道">热点转发</button>
-                                <button id="KANO_WG_BTN_BOOT" type="button" style="margin:0;">开机自启</button>
-                                <button id="KANO_WG_BTN_SFP" type="button" style="margin:0;" title="切换展锐硬件转发 /proc/net/sfp/enable">SFP硬件转发</button>
-                                <button id="KANO_WG_BTN_KEYGEN" type="button" style="margin:0;">生成密钥</button>
-                                <button id="KANO_WG_BTN_DIAG" type="button" style="margin:0;">网络诊断 / Ping</button>
-                                <button id="KANO_WG_BTN_UNINSTALL" type="button" style="margin:0;background:#b91c1c;color:#fff;">卸载</button>
-                            </div>
+    $('#wg_btn_stop').onclick = async () => {
+        if (!(await requireRoot())) return;
+        const res = await runShellWithRoot(`${SVC} stop`, 15000);
+        toast(res.success ? (res.content || '已停止') : '停止失败', res.success ? 'pink' : 'red');
+        await refreshStatus();
+        await loadLog(true);
+    };
 
-                            <div class="kwg-opt-row">
-                                <label>路由模式:
-                                    <select id="KANO_WG_ROUTE_MODE" style="padding:2px 6px;border-radius:4px;">
-                                        <option value="auto">跟随配置 (AllowedIPs)</option>
-                                        <option value="subnet">仅内网分流</option>
-                                        <option value="global">全局 IPv4 出口</option>
-                                    </select>
-                                </label>
-                                <label title="仅在「仅内网分流」模式生效，留空自动使用 AllowedIPs 中的内网段">分流子网:
-                                    <input id="KANO_WG_OPT_SUBNETS" placeholder="如 10.66.0.0/24,192.168.1.0/24" style="width:190px;padding:2px 6px;border-radius:4px;font-size:12px;">
-                                </label>
-                                <label><input id="KANO_WG_OPT_SNAT" type="checkbox" checked> 热点 SNAT</label>
-                                <label><input id="KANO_WG_OPT_DDNS" type="checkbox" checked> DDNS 保活</label>
-                                <label>Endpoint 偏好:
-                                    <select id="KANO_WG_OPT_PREFER" style="padding:2px 6px;border-radius:4px;">
-                                        <option value="auto">自动 (IPv4/纯IPv6)</option>
-                                        <option value="v6">优先 IPv6</option>
-                                        <option value="v4">优先 IPv4</option>
-                                    </select>
-                                </label>
-                                <button id="KANO_WG_BTN_APPLY_OPTS" type="button" class="kwg-small-btn">应用策略并重启</button>
-                            </div>
+    $('#wg_btn_boot').onclick = async () => {
+        if (!(await requireRoot())) return;
+        if (state.bootEnabled) {
+            await runShellWithRoot(`sed -i '/kano_wireguard/d' "${BOOT_SH}" 2>/dev/null`);
+            toast('已取消开机自启', 'green');
+        } else {
+            await runShellWithRoot(`
+                touch "${BOOT_SH}"
+                grep -qxF '${SVC} start' "${BOOT_SH}" || echo '${SVC} start' >> "${BOOT_SH}"
+            `);
+            toast('已设置开机自启', 'green');
+        }
+        await refreshStatus();
+    };
 
-                            <div class="kwg-grid">
-                                <!-- 左栏：配置编辑 -->
-                                <div class="kwg-card">
-                                    <div class="kwg-subbar">
-                                        <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
-                                            <strong>配置文件</strong>
-                                            <select id="KANO_WG_PROFILE_SEL" style="padding:2px 6px;border-radius:4px;font-size:12px;"></select>
-                                            <button id="KANO_WG_BTN_NEW_PROF" type="button" class="kwg-small-btn">+新建</button>
-                                            <button id="KANO_WG_BTN_DEL_PROF" type="button" class="kwg-small-btn">删除</button>
-                                        </div>
-                                        <div style="display:flex;gap:5px;flex-wrap:wrap;">
-                                            <select id="KANO_WG_TPL_SEL" style="padding:2px 4px;border-radius:4px;font-size:11px;">
-                                                <option value="">套用模板...</option>
-                                                <option value="openwrt_subnet">OpenWrt 内网分流</option>
-                                                <option value="openwrt_global">OpenWrt 全局出口</option>
-                                            </select>
-                                            <input id="KANO_WG_IMPORT_CONF" type="file" accept=".conf,.txt" style="display:none;">
-                                            <button id="KANO_WG_BTN_IMPORT" type="button" class="kwg-small-btn">导入.conf</button>
-                                            <button id="KANO_WG_BTN_READ" type="button" class="kwg-small-btn">读取</button>
-                                            <button id="KANO_WG_BTN_SAVE" type="button" class="kwg-small-btn" style="background:var(--dark-btn-color-active);">保存并重启</button>
-                                        </div>
-                                    </div>
-                                    <textarea id="KANO_WG_CONF_EDITOR" class="kwg-mono" spellcheck="false" placeholder="粘贴 OpenWrt 导出的 WireGuard 客户端配置..."></textarea>
-                                </div>
+    $('#wg_btn_hotspot').onclick = async () => {
+        if (!(await requireRoot())) return;
+        const cmd = state.hotspotEnabled ? `${SVC} disable_ap_access` : `${SVC} enable_ap_access`;
+        const res = await runShellWithRoot(cmd, 15000);
+        toast(esc(res.content || '已更新热点转发设置'), 'green', 4000);
+        await refreshStatus();
+    };
 
-                                <!-- 右栏：Peer 实时状态 / 日志 -->
-                                <div class="kwg-card">
-                                    <div class="kwg-subbar">
-                                        <div style="display:flex;gap:6px;align-items:center;">
-                                            <button id="KANO_WG_TAB_PEERS" type="button" class="kwg-small-btn" style="background:var(--dark-btn-color-active);">Peer 实时状态</button>
-                                            <button id="KANO_WG_TAB_LOG" type="button" class="kwg-small-btn">运行日志</button>
-                                        </div>
-                                        <div style="display:flex;gap:5px;">
-                                            <button id="KANO_WG_BTN_REFRESH" type="button" class="kwg-small-btn">刷新</button>
-                                            <button id="KANO_WG_BTN_EXPORT_LOG" type="button" class="kwg-small-btn">导出日志</button>
-                                        </div>
-                                    </div>
-                                    <div id="KANO_WG_PEERS_VIEW" style="max-height:310px;overflow:auto;"></div>
-                                    <textarea id="KANO_WG_LOG_VIEW" class="kwg-mono" readonly style="display:none;"></textarea>
-                                </div>
-                            </div>
-                        </div>
+    $('#wg_btn_sfp').onclick = async () => {
+        if (!(await requireRoot())) return;
+        const nextVal = state.sfpState === '0' ? '1' : '0';
+        const res = await runShellWithRoot(`${SVC} toggle_sfp ${nextVal}`, 8000);
+        toast(esc(res.content || `SFP 已切换为 ${nextVal}`), 'green', 3500);
+        await refreshStatus();
+    };
+
+    // ===== 配置保存 / 校验 / 多档案 / 模板 / 导入导出 =====
+    const saveCurrentConf = async (andRestart) => {
+        if (!(await requireRoot())) return;
+        const text = confEditor.value;
+        if (!text.trim()) return toast('配置内容不能为空', 'red');
+        const p = state.activeProfile || 'wg0';
+        try {
+            toast('正在保存配置...', '', 2500);
+            await uploadTextToDevice(text, `${p}.conf`, `${CONF_DIR}/${p}.conf`, '600');
+            const vRes = await runShellWithRoot(`${SVC} validate_conf "${CONF_DIR}/${p}.conf"`, 8000);
+            if (!vRes.success || String(vRes.content || '').startsWith('第') || String(vRes.content || '').includes('缺少') || String(vRes.content || '').includes('无效')) {
+                toast(`已保存，但语法校验未通过：${esc(vRes.content)}`, 'red', 7000);
+                return;
+            }
+            if (andRestart) {
+                toast('保存成功，正在重启 WireGuard...', 'green', 3000);
+                const r = await runShellWithRoot(`${SVC} restart`, 30000);
+                if (!r.success || String(r.content || '').includes('失败')) {
+                    toast(`重启失败：${esc(r.content)}`, 'red', 7000);
+                } else {
+                    toast(esc(r.content || '配置已生效'), 'green', 4000);
+                }
+                await refreshStatus();
+                await loadLog(true);
+            } else {
+                toast('配置已保存且语法校验通过', 'green', 3000);
+            }
+        } catch (err) {
+            toast(`保存失败：${err.message || err}`, 'red', 6000);
+        }
+    };
+
+    $('#wg_btn_save_restart').onclick = () => saveCurrentConf(true);
+    $('#wg_btn_save_only').onclick = () => saveCurrentConf(false);
+    $('#wg_btn_read_conf').onclick = async () => {
+        if (!(await requireRoot())) return;
+        await loadActiveConf();
+        toast('已重新读取配置文件', 'green', 2000);
+    };
+
+    $('#wg_btn_validate').onclick = async () => {
+        if (!(await requireRoot())) return;
+        try {
+            await uploadTextToDevice(confEditor.value, 'validate.tmp', `${MOD_DIR}/run/validate.tmp`, '600');
+            const r = await runShellWithRoot(`${SVC} validate_conf "${MOD_DIR}/run/validate.tmp"; rm -f "${MOD_DIR}/run/validate.tmp"`, 8000);
+            try {
+                const parsed = JSON.parse(r.content.trim());
+                toast(`✅ 语法正确！公钥: ${parsed.public_key.slice(0, 12)}... ｜ 节点数: ${(parsed.peers || []).length} ｜ 全局路由: ${parsed.has_default_v4 ? '是' : '否'}`, 'green', 5000);
+            } catch {
+                toast(`❌ 语法错误：${esc(r.content)}`, 'red', 7000);
+            }
+        } catch (err) {
+            toast(`校验失败：${err.message || err}`, 'red', 5000);
+        }
+    };
+
+    profileSelect.onchange = async () => {
+        if (!(await requireRoot())) return;
+        const target = profileSelect.value;
+        const r = await runShellWithRoot(`${SVC} switch_profile "${target}"`, 8000);
+        if (r.success) {
+            state.activeProfile = target;
+            await loadActiveConf();
+            toast(`已切换到 ${target}.conf（点击「保存并重启」生效）`, 'green', 3500);
+        } else {
+            toast(esc(r.content || '切换失败'), 'red');
+        }
+    };
+
+    $('#wg_profile_new').onclick = async () => {
+        if (!(await requireRoot())) return;
+        const name = (window.prompt('请输入新配置名称（仅限字母/数字/下划线/短横线，如 home）：', '') || '').trim().replace(/\.conf$/i, '');
+        if (!name) return;
+        if (!/^[a-zA-Z0-9_-]{1,32}$/.test(name)) {
+            return toast('名称不合法，仅允许字母、数字、下划线和短横线', 'red');
+        }
+        const tpl = `[Interface]\nPrivateKey = REPLACE_WITH_PRIVATE_KEY\nAddress = 10.66.66.2/24\nMTU = 1380\n\n[Peer]\nPublicKey = REPLACE_WITH_PEER_PUBLIC_KEY\nEndpoint = example.com:51820\nAllowedIPs = 10.66.66.0/24\nPersistentKeepalive = 25\n`;
+        try {
+            await uploadTextToDevice(tpl, `${name}.conf`, `${CONF_DIR}/${name}.conf`, '600');
+            await runShellWithRoot(`${SVC} switch_profile "${name}"`, 8000);
+            await loadProfiles();
+            await loadActiveConf();
+            toast(`已新建并切换到 ${name}.conf`, 'green');
+        } catch (err) {
+            toast(`新建失败：${err.message || err}`, 'red');
+        }
+    };
+
+    $('#wg_profile_del').onclick = async () => {
+        if (!(await requireRoot())) return;
+        const p = state.activeProfile;
+        if (p === 'wg0') return toast('默认配置 wg0.conf 不可删除', 'orange');
+        if (!window.confirm(`确定删除配置 ${p}.conf 吗？`)) return;
+        const r = await runShellWithRoot(`${SVC} delete_profile "${p}"`, 8000);
+        toast(esc(r.content || '已删除'), r.success ? 'green' : 'red');
+        await loadProfiles();
+        await loadActiveConf();
+    };
+
+    $('#wg_tpl_client').onclick = () => {
+        confEditor.value = `# WireGuard 客户端 - 子网互通模式（仅访问对端局域网，不影响正常上网）\n[Interface]\nPrivateKey = REPLACE_WITH_YOUR_PRIVATE_KEY\nAddress = 10.66.66.2/24\nMTU = 1380\n\n[Peer]\nPublicKey = REPLACE_WITH_SERVER_PUBLIC_KEY\nEndpoint = your.ddns.com:51820\nAllowedIPs = 10.66.66.0/24, 192.168.1.0/24\nPersistentKeepalive = 25\n`;
+        toast('已填入客户端分流模板', '', 2000);
+    };
+
+    $('#wg_tpl_global').onclick = () => {
+        confEditor.value = `# WireGuard 客户端 - 全局出口模式（自动保护 192.168.0.0/24 管理网段不掉后台）\n[Interface]\nPrivateKey = REPLACE_WITH_YOUR_PRIVATE_KEY\nAddress = 10.66.66.2/24\nDNS = 223.5.5.5\nMTU = 1380\n\n[Peer]\nPublicKey = REPLACE_WITH_SERVER_PUBLIC_KEY\nEndpoint = your.vps.ip:51820\nAllowedIPs = 0.0.0.0/0\nPersistentKeepalive = 25\n`;
+        toast('已填入客户端全局模板', '', 2000);
+    };
+
+    $('#wg_tpl_server').onclick = () => {
+        confEditor.value = `# WireGuard 服务端模式（U30 Air 作为节点，支持 IPv6 公网直连或端口映射连入）\n[Interface]\nPrivateKey = REPLACE_WITH_SERVER_PRIVATE_KEY\nAddress = 10.77.77.1/24\nListenPort = 51820\nMTU = 1380\n\n# 客户端 #1（使用「密钥/配对向导」可一键成对生成）\n[Peer]\nPublicKey = REPLACE_WITH_CLIENT_PUBLIC_KEY\nAllowedIPs = 10.77.77.2/32\n`;
+        toast('已填入服务端模板', '', 2000);
+    };
+
+    // 导入/导出 .conf
+    const importInput = $('#wg_import_file_input');
+    $('#wg_btn_import').onclick = () => importInput.click();
+    importInput.onchange = (e) => {
+        const f = e.target.files?.[0];
+        importInput.value = '';
+        if (!f) return;
+        const reader = new FileReader();
+        reader.onload = () => {
+            confEditor.value = String(reader.result || '');
+            toast(`已载入 ${f.name}，请核对后点击「保存并重启」`, 'green', 4000);
+        };
+        reader.readAsText(f);
+    };
+    $('#wg_btn_export').onclick = () => {
+        downloadTextAsFile(`${state.activeProfile || 'wg0'}.conf`, confEditor.value || '');
+        toast('已导出配置文件', 'green', 2000);
+    };
+
+    // 右栏视图切换与日志导出
+    const tabPeers = $('#wg_tab_peers');
+    const tabLog = $('#wg_tab_log');
+    const switchRightTab = (tab) => {
+        state.rightTab = tab;
+        peersView.style.display = tab === 'peers' ? '' : 'none';
+        logView.style.display = tab === 'log' ? '' : 'none';
+        tabPeers.style.background = tab === 'peers' ? 'var(--dark-btn-color-active)' : '';
+        tabLog.style.background = tab === 'log' ? 'var(--dark-btn-color-active)' : '';
+        if (tab === 'log') loadLog(true);
+        else refreshStatus();
+    };
+    tabPeers.onclick = () => switchRightTab('peers');
+    tabLog.onclick = () => switchRightTab('log');
+    $('#wg_btn_refresh_right').onclick = () => {
+        if (state.rightTab === 'log') loadLog(true);
+        else refreshStatus();
+        toast('已刷新', '', 1500);
+    };
+    $('#wg_btn_export_log').onclick = async () => {
+        await loadLog(true);
+        downloadTextAsFile(`wireguard_${Date.now()}.log`, logView.value || '');
+    };
+
+    // ===== 🔑 密钥与客户端/服务端配对向导弹窗 =====
+    $('#wg_btn_wizard').onclick = async () => {
+        if (!(await requireRoot())) return;
+        const genPair = async () => {
+            const r = await runShellWithRoot(`${SVC} genkeypair`, 8000);
+            if (!r.success) throw new Error(r.content || '生成密钥失败');
+            return JSON.parse(r.content.trim());
+        };
+        let localK, peerK;
+        try {
+            toast('正在生成 Curve25519 密钥对...', '', 2000);
+            [localK, peerK] = await Promise.all([genPair(), genPair()]);
+        } catch (err) {
+            return toast(err.message, 'red');
+        }
+
+        const cid = 'wg_wiz_' + randId();
+        const { el, close } = createFixedToast(cid, `
+            <div style="pointer-events:all;width:88vw;max-width:680px;font-size:12px;">
+                <div class="title" style="margin:0 0 8px 0;">🔑 WireGuard 密钥与配置配对向导</div>
+                <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px;">
+                    <div>
+                        <div style="opacity:.8;margin-bottom:3px;">本机 PrivateKey</div>
+                        <input id="${cid}_lpriv" type="text" value="${esc(localK.private_key)}" style="width:100%;padding:5px;box-sizing:border-box;" />
                     </div>
+                    <div>
+                        <div style="opacity:.8;margin-bottom:3px;">本机 PublicKey（发给对端）</div>
+                        <input id="${cid}_lpub" type="text" readonly value="${esc(localK.public_key)}" style="width:100%;padding:5px;box-sizing:border-box;" />
+                    </div>
+                    <div>
+                        <div style="opacity:.8;margin-bottom:3px;">对端 PrivateKey（成对生成用）</div>
+                        <input id="${cid}_ppriv" type="text" value="${esc(peerK.private_key)}" style="width:100%;padding:5px;box-sizing:border-box;" />
+                    </div>
+                    <div>
+                        <div style="opacity:.8;margin-bottom:3px;">对端 PublicKey</div>
+                        <input id="${cid}_ppub" type="text" readonly value="${esc(peerK.public_key)}" style="width:100%;padding:5px;box-sizing:border-box;" />
+                    </div>
+                    <div>
+                        <div style="opacity:.8;margin-bottom:3px;">预共享密钥 PresharedKey (可选)</div>
+                        <input id="${cid}_psk" type="text" value="${esc(localK.preshared_key)}" style="width:100%;padding:5px;box-sizing:border-box;" />
+                    </div>
+                    <div>
+                        <div style="opacity:.8;margin-bottom:3px;">角色模式</div>
+                        <select id="${cid}_role" style="width:100%;padding:5px;background:#1e293b;color:#fff;border-radius:6px;border:1px solid skyblue;">
+                            <option value="server">U30 Air 做服务端（同时生成对端客户端配置）</option>
+                            <option value="client">U30 Air 做客户端（填入已有服务端信息）</option>
+                        </select>
+                    </div>
+                    <div>
+                        <div style="opacity:.8;margin-bottom:3px;">本机隧道 IP (Address)</div>
+                        <input id="${cid}_lip" type="text" value="10.77.77.1/24" style="width:100%;padding:5px;box-sizing:border-box;" />
+                    </div>
+                    <div>
+                        <div style="opacity:.8;margin-bottom:3px;">对端隧道 IP / 允许网段</div>
+                        <input id="${cid}_pip" type="text" value="10.77.77.2/32" style="width:100%;padding:5px;box-sizing:border-box;" />
+                    </div>
+                    <div>
+                        <div style="opacity:.8;margin-bottom:3px;">监听端口 / Endpoint 端口</div>
+                        <input id="${cid}_port" type="text" value="51820" style="width:100%;padding:5px;box-sizing:border-box;" />
+                    </div>
+                    <div>
+                        <div style="opacity:.8;margin-bottom:3px;">公网地址或 DDNS（服务端模式填 U30 公网/IPv6）</div>
+                        <input id="${cid}_ep" type="text" placeholder="如 [240a:...]:51820 或 wg.example.com" style="width:100%;padding:5px;box-sizing:border-box;" />
+                    </div>
+                </div>
+                <div style="margin-bottom:8px;">
+                    <div style="opacity:.8;margin-bottom:3px;">对端配置预览（可直接复制/下载导入手机或电脑 WireGuard）</div>
+                    <textarea id="${cid}_peer_preview" readonly style="width:100%;height:125px;box-sizing:border-box;font-family:monospace;font-size:11.5px;padding:6px;background:#0f172a;color:#93c5fd;border-radius:6px;border:1px solid #334155;"></textarea>
+                </div>
+                <div style="display:flex;flex-wrap:wrap;gap:6px;justify-content:flex-end;">
+                    <button id="${cid}_regen">🎲 重新生成密钥</button>
+                    <button id="${cid}_copy_lpub">复制本机公钥</button>
+                    <button id="${cid}_dl_peer">💾 下载对端 .conf</button>
+                    <button id="${cid}_apply_local" style="background:var(--dark-btn-color-active);">✅ 填入本机编辑器</button>
+                    <button id="${cid}_close">关闭</button>
                 </div>
             </div>
         `);
 
-        // Bind install handlers
-        document.getElementById('KANO_WG_BTN_MIRROR').onclick = () => {
-            const inp = document.getElementById('KANO_WG_ZIP_URL');
-            if (!inp) return;
-            if (inp.value.startsWith(GH_PROXY_PREFIX)) {
-                inp.value = inp.value.slice(GH_PROXY_PREFIX.length);
-                toast('已切换为 GitHub 直连地址', 'blue', 2500);
+        const q = (id) => el.querySelector(`#${cid}_${id}`);
+        const buildPairText = () => {
+            const role = q('role').value;
+            const lpriv = q('lpriv').value.trim();
+            const lpub = q('lpub').value.trim();
+            const ppriv = q('ppriv').value.trim();
+            const ppub = q('ppub').value.trim();
+            const psk = q('psk').value.trim();
+            const lip = q('lip').value.trim() || '10.77.77.1/24';
+            const pip = q('pip').value.trim() || '10.77.77.2/32';
+            const port = q('port').value.trim() || '51820';
+            let ep = q('ep').value.trim();
+            if (ep && !ep.includes(':')) ep = `${ep}:${port}`;
+            else if (ep && ep.includes(':') && !ep.startsWith('[') && (ep.match(/:/g) || []).length > 1) ep = `[${ep}]:${port}`;
+
+            const pskLine = psk ? `PresharedKey = ${psk}\n` : '';
+            if (role === 'server') {
+                const localConf = `[Interface]\nPrivateKey = ${lpriv}\nAddress = ${lip}\nListenPort = ${port}\nMTU = 1380\n\n[Peer]\nPublicKey = ${ppub}\n${pskLine}AllowedIPs = ${pip}\n`;
+                const peerAddr = pip.includes('/') ? pip.replace(/\/32$/, '/24') : `${pip}/24`;
+                const peerConf = `[Interface]\nPrivateKey = ${ppriv}\nAddress = ${peerAddr}\nMTU = 1380\n\n[Peer]\nPublicKey = ${lpub}\n${pskLine}Endpoint = ${ep || `YOUR_U30_IPV6_OR_DDNS:${port}`}\nAllowedIPs = ${lip.replace(/\.\d+\/\d+$/, '.0/24')}, 192.168.0.0/24\nPersistentKeepalive = 25\n`;
+                return { localConf, peerConf };
             } else {
-                inp.value = GH_PROXY_PREFIX + inp.value;
-                toast('已启用 GitHub 镜像加速前缀', 'green', 2500);
+                const localConf = `[Interface]\nPrivateKey = ${lpriv}\nAddress = ${lip}\nMTU = 1380\n\n[Peer]\nPublicKey = ${ppub}\n${pskLine}Endpoint = ${ep || `SERVER_HOST:${port}`}\nAllowedIPs = ${pip}\nPersistentKeepalive = 25\n`;
+                const peerConf = `# 请在你的 WireGuard 服务端添加如下 [Peer] 块：\n[Peer]\nPublicKey = ${lpub}\n${pskLine}AllowedIPs = ${lip.replace(/\/\d+$/, '/32')}\n`;
+                return { localConf, peerConf };
             }
         };
-        document.getElementById('KANO_WG_BTN_ONLINE_INSTALL').onclick = () => {
-            const url = document.getElementById('KANO_WG_ZIP_URL')?.value || DEFAULT_ZIP_URL;
-            deployOnlineZip(url);
-        };
-        const zipInput = document.getElementById('KANO_WG_ZIP_FILE');
-        document.getElementById('KANO_WG_BTN_OFFLINE_INSTALL').onclick = () => zipInput.click();
-        zipInput.onchange = async (e) => {
-            const file = e.target.files && e.target.files[0];
-            e.target.value = '';
-            if (file) await deployUploadedZip(file);
-        };
 
-        // Bind main action handlers
-        document.getElementById('KANO_WG_BTN_START').onclick = async () => {
-            if (!(await checkRoot())) return toast('请先开启高级功能！', 'red');
-            toast('正在启动/重启 WireGuard ...', 'blue', 3000);
-            const r = await runShellWithRoot(`${SVC} restart`, 30000);
-            toast((r?.content || (r?.success ? '已启动' : '启动失败')).replaceAll('\n', '<br>'), r?.success ? 'green' : 'red', 5000);
-            await pollOnce();
+        const syncPreview = () => {
+            q('peer_preview').value = buildPairText().peerConf;
         };
-
-        document.getElementById('KANO_WG_BTN_STOP').onclick = async () => {
-            if (!(await checkRoot())) return toast('请先开启高级功能！', 'red');
-            const r = await runShellWithRoot(`${SVC} stop`, 20000);
-            toast((r?.content || '已停止').replaceAll('\n', '<br>'), 'green', 4000);
-            await pollOnce();
-        };
-
-        document.getElementById('KANO_WG_BTN_NAT').onclick = async () => {
-            if (!(await checkRoot())) return toast('请先开启高级功能！', 'red');
-            const enable = !(currentState && currentState.hotspot_enabled);
-            const r = await runShellWithRoot(`${SVC} ${enable ? 'enable_ap_access' : 'disable_ap_access'}`, 15000);
-            toast(r?.content || (enable ? '已开启热点转发' : '已关闭热点转发'), 'green', 4000);
-            await pollOnce();
-        };
-
-        document.getElementById('KANO_WG_BTN_BOOT').onclick = async () => {
-            if (!(await checkRoot())) return toast('请先开启高级功能！', 'red');
-            const isBoot = !!(currentState && currentState.boot_enabled);
-            if (isBoot) {
-                await runShellWithRoot(`sed -i '/kano_wireguard/d' ${BOOT_SH}`, 10000);
-                toast('已取消开机自启', 'green', 3000);
+        ['role', 'lpriv', 'ppriv', 'psk', 'lip', 'pip', 'port', 'ep'].forEach(k => {
+            q(k).addEventListener('input', syncPreview);
+            q(k).addEventListener('change', syncPreview);
+        });
+        q('role').addEventListener('change', () => {
+            if (q('role').value === 'client') {
+                q('lip').value = '10.66.66.2/24';
+                q('pip').value = '10.66.66.0/24';
             } else {
-                await runShellWithRoot(`grep -qxF '${SVC} start' ${BOOT_SH} 2>/dev/null || echo '${SVC} start' >> ${BOOT_SH}`, 10000);
-                toast('已设置开机自启', 'green', 3000);
+                q('lip').value = '10.77.77.1/24';
+                q('pip').value = '10.77.77.2/32';
             }
-            await pollOnce();
-        };
+            syncPreview();
+        });
+        syncPreview();
 
-        document.getElementById('KANO_WG_BTN_SFP').onclick = async () => {
-            if (!(await checkRoot())) return toast('请先开启高级功能！', 'red');
-            const target = (currentState && currentState.sfp_enable === '0') ? '1' : '0';
-            const r = await runShellWithRoot(`${SVC} toggle_sfp ${target}`, 10000);
-            toast(r?.content || `SFP 已切换为 ${target}`, 'green', 3500);
-            await pollOnce();
-        };
-
-        document.getElementById('KANO_WG_BTN_KEYGEN').onclick = openKeygenModal;
-        document.getElementById('KANO_WG_BTN_DIAG').onclick = openDiagModal;
-
-        document.getElementById('KANO_WG_BTN_UNINSTALL').onclick = async () => {
-            if (!(await checkRoot())) return toast('请先开启高级功能！', 'red');
-            if (uninstallResetTimer) clearTimeout(uninstallResetTimer);
-            uninstallResetTimer = setTimeout(() => { uninstallClicks = 0; }, 2500);
-            uninstallClicks++;
-            if (uninstallClicks < 3) {
-                return toast(`再点击 ${3 - uninstallClicks} 次确认卸载 WireGuard`, 'orange', 2500);
-            }
-            uninstallClicks = 0;
-            toast('正在停止并卸载 WireGuard ...', 'blue', 3000);
-            await runShellWithRoot(`${SVC} stop 2>/dev/null; sed -i '/kano_wireguard/d' ${BOOT_SH} 2>/dev/null; rm -rf ${MODULE_DIR}`, 20000);
-            toast('WireGuard 已彻底卸载', 'green', 4000);
-            await refreshAll(false);
-        };
-
-        // Strategy options apply
-        document.getElementById('KANO_WG_BTN_APPLY_OPTS').onclick = async () => {
-            if (!(await checkRoot())) return toast('请先开启高级功能！', 'red');
+        q('regen').onclick = async () => {
             try {
-                toast('正在保存路由策略并重启 WireGuard ...', 'blue', 3000);
-                await saveSettingsPatch({
-                    ROUTE_MODE: document.getElementById('KANO_WG_ROUTE_MODE').value,
-                    SUBNET_CIDRS: (document.getElementById('KANO_WG_OPT_SUBNETS').value || '').trim(),
-                    SNAT_ENABLED: document.getElementById('KANO_WG_OPT_SNAT').checked ? 'true' : 'false',
-                    DDNS_WATCH: document.getElementById('KANO_WG_OPT_DDNS').checked ? 'true' : 'false',
-                    ENDPOINT_PREFER: document.getElementById('KANO_WG_OPT_PREFER').value,
-                });
-                const r = await runShellWithRoot(`${SVC} restart`, 30000);
-                toast((r?.content || '策略已生效').replaceAll('\n', '<br>'), r?.success ? 'green' : 'red', 5000);
-                await pollOnce();
-            } catch (e) {
-                toast(`保存策略失败: ${e.message}`, 'red', 5000);
+                const [nk1, nk2] = await Promise.all([genPair(), genPair()]);
+                q('lpriv').value = nk1.private_key;
+                q('lpub').value = nk1.public_key;
+                q('ppriv').value = nk2.private_key;
+                q('ppub').value = nk2.public_key;
+                q('psk').value = nk1.preshared_key;
+                syncPreview();
+                toast('已重新生成密钥对', 'green', 2000);
+            } catch (err) {
+                toast(err.message, 'red');
             }
         };
-
-        // Profile management
-        document.getElementById('KANO_WG_PROFILE_SEL').onchange = async (e) => {
-            const name = e.target.value;
-            await runShellWithRoot(`${SVC} switch_profile '${name}'`, 10000);
-            toast(`已切换到 ${name}.conf（点击「启动/重启」生效）`, 'green', 3500);
-            await loadConfigText();
-            await pollOnce();
+        q('copy_lpub').onclick = () => copyToClipboard(q('lpub').value.trim());
+        q('dl_peer').onclick = () => {
+            downloadTextAsFile('wg_peer_client.conf', buildPairText().peerConf);
+            toast('已导出对端配置文件', 'green', 2000);
         };
-        document.getElementById('KANO_WG_BTN_NEW_PROF').onclick = async () => {
-            const raw = prompt('输入新配置档案名（仅字母/数字/下划线/短横线，例如 home_openwrt）:');
-            const clean = (raw || '').replace(/[^A-Za-z0-9_-]/g, '');
-            if (!clean) return;
-            await runShellWithRoot(`${SVC} switch_profile '${clean}'`, 10000);
-            await loadProfiles();
-            await loadConfigText();
-            toast(`已创建并切换至 ${clean}.conf`, 'green', 3500);
+        q('apply_local').onclick = () => {
+            confEditor.value = buildPairText().localConf;
+            close();
+            toast('已填入本机配置编辑器，请确认后点击「保存并重启」', 'green', 4000);
         };
-        document.getElementById('KANO_WG_BTN_DEL_PROF').onclick = async () => {
-            const sel = document.getElementById('KANO_WG_PROFILE_SEL');
-            const name = sel?.value;
-            if (!name || name === 'wg0') return toast('默认配置 wg0.conf 不可删除', 'orange');
-            if (!confirm(`确定删除配置档案 ${name}.conf ？`)) return;
-            const r = await runShellWithRoot(`${SVC} delete_profile '${name}'`, 10000);
-            toast(r?.content || '已删除', 'green', 3000);
-            await loadProfiles();
-            await loadConfigText();
-        };
-
-        // Template & .conf import/save/read
-        document.getElementById('KANO_WG_TPL_SEL').onchange = (e) => {
-            const key = e.target.value;
-            e.target.value = '';
-            if (!key || !TEMPLATES[key]) return;
-            const ta = document.getElementById('KANO_WG_CONF_EDITOR');
-            if (ta) {
-                ta.value = TEMPLATES[key];
-                toast('已载入模板，请替换密钥与 OpenWrt 地址后保存', 'blue', 4000);
-            }
-        };
-        const importInput = document.getElementById('KANO_WG_IMPORT_CONF');
-        document.getElementById('KANO_WG_BTN_IMPORT').onclick = () => importInput.click();
-        importInput.onchange = async (e) => {
-            const f = e.target.files && e.target.files[0];
-            e.target.value = '';
-            if (!f) return;
-            const txt = await f.text();
-            const ta = document.getElementById('KANO_WG_CONF_EDITOR');
-            if (ta) {
-                ta.value = txt;
-                toast(`已导入 ${f.name}，请核对后点击「保存并重启」`, 'green', 4000);
-            }
-        };
-        document.getElementById('KANO_WG_BTN_READ').onclick = async () => {
-            await loadConfigText();
-            toast('已重新读取配置文件', 'green', 2500);
-        };
-        document.getElementById('KANO_WG_BTN_SAVE').onclick = async () => {
-            if (!(await checkRoot())) return toast('请先开启高级功能！', 'red');
-            const ta = document.getElementById('KANO_WG_CONF_EDITOR');
-            if (!ta || !ta.value.trim()) return toast('配置内容不能为空', 'orange');
-            try {
-                toast('正在上传并校验配置...', 'blue', 3000);
-                await uploadTextFileToDevice(ta.value, 'wg0.conf', currentConfPath, '600');
-                const valRes = await runShellWithRoot(`${SVC} validate`, 10000);
-                if (!valRes || !valRes.success) {
-                    return toast(`配置已保存但校验未通过：<br><pre style="white-space:pre-wrap;margin:4px 0 0;">${escapeHtml(valRes?.content || '')}</pre>`, 'red', 8000);
-                }
-                toast('校验通过，正在重启 WireGuard ...', 'blue', 3000);
-                const r = await runShellWithRoot(`${SVC} restart`, 30000);
-                toast((r?.content || '保存并重启成功').replaceAll('\n', '<br>'), r?.success ? 'green' : 'red', 5000);
-                await pollOnce();
-            } catch (e) {
-                toast(`保存失败: ${e.message}`, 'red', 6000);
-            }
-        };
-
-        // Right-column tabs
-        const tabPeers = document.getElementById('KANO_WG_TAB_PEERS');
-        const tabLog = document.getElementById('KANO_WG_TAB_LOG');
-        const peersView = document.getElementById('KANO_WG_PEERS_VIEW');
-        const logView = document.getElementById('KANO_WG_LOG_VIEW');
-
-        tabPeers.onclick = () => {
-            activeTab = 'peers';
-            tabPeers.style.background = 'var(--dark-btn-color-active)';
-            tabLog.style.background = '';
-            peersView.style.display = 'block';
-            logView.style.display = 'none';
-            pollOnce();
-        };
-        tabLog.onclick = () => {
-            activeTab = 'log';
-            tabLog.style.background = 'var(--dark-btn-color-active)';
-            tabPeers.style.background = '';
-            peersView.style.display = 'none';
-            logView.style.display = 'block';
-            refreshLog();
-        };
-        document.getElementById('KANO_WG_BTN_REFRESH').onclick = () => {
-            activeTab === 'peers' ? pollOnce() : refreshLog();
-            toast('已刷新', 'green', 1500);
-        };
-        document.getElementById('KANO_WG_BTN_EXPORT_LOG').onclick = async () => {
-            const res = await runShellWithRoot(`cat ${MODULE_DIR}/wireguard.log 2>/dev/null || echo ""`, 10000);
-            const safe = (res?.content || '').replace(/(PrivateKey|PresharedKey)\s*=\s*\S+/gi, '$1 = ***REDACTED***');
-            const blob = new Blob([safe], { type: 'text/plain;charset=utf-8' });
-            const url = URL.createObjectURL(blob);
-            const a = document.createElement('a');
-            a.href = url;
-            a.download = 'wireguard_u30air.log';
-            document.body.appendChild(a);
-            a.click();
-            a.remove();
-            URL.revokeObjectURL(url);
-            toast('日志已导出（私钥已自动脱敏）', 'green', 3000);
-        };
-
-        // Collapse wiring (polls only while expanded)
-        if (typeof collapseGen === 'function') {
-            collapseGen('#collapse_kano_wg_btn', '#collapse_kano_wg', '#collapse_kano_wg', async (state) => {
-                if (state === 'open') {
-                    await refreshAll(true);
-                    if (await checkInstalled()) startPolling();
-                } else {
-                    stopPolling();
-                }
-            });
-        }
-        if (localStorage.getItem('#collapse_kano_wg') === 'open') {
-            await refreshAll(true);
-            if (await checkInstalled()) startPolling();
-        }
-
-        window.addEventListener('beforeunload', stopPolling);
+        q('close').onclick = () => close();
     };
 
-    window.__KANO_WG__ = { refreshAll, pollOnce };
-    mount();
+    // ===== ⚙ 高级设置弹窗 =====
+    $('#wg_btn_settings').onclick = async () => {
+        if (!(await requireRoot())) return;
+        const m = state.lastStatus?.meta || {};
+        const cid = 'wg_set_' + randId();
+        const { el, close } = createFixedToast(cid, `
+            <div style="pointer-events:all;width:85vw;max-width:460px;font-size:12px;">
+                <div class="title" style="margin:0 0 10px 0;">⚙ WireGuard 高级设置</div>
+                <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:10px;">
+                    <label style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+                        <span>数据面模式</span>
+                        <select id="${cid}_mode" style="padding:4px 8px;background:#1e293b;color:#fff;border-radius:6px;border:1px solid skyblue;">
+                            <option value="auto" ${(m.wg_mode || 'auto') === 'auto' ? 'selected' : ''}>auto (内核态优先，自动回退)</option>
+                            <option value="kernel" ${m.wg_mode === 'kernel' ? 'selected' : ''}>kernel (强制内核态)</option>
+                            <option value="userspace" ${m.wg_mode === 'userspace' ? 'selected' : ''}>userspace (强制 wireguard-go)</option>
+                        </select>
+                    </label>
+                    <label style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+                        <span>默认 MTU (配置未指定时)</span>
+                        <input id="${cid}_mtu" type="number" min="1200" max="1500" value="${esc(m.default_mtu || '1380')}" style="width:110px;padding:4px 6px;" />
+                    </label>
+                    <label style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+                        <span>DDNS 保活检查间隔 (秒)</span>
+                        <input id="${cid}_ddns_int" type="number" min="15" max="3600" value="${esc(m.ddns_interval || '60')}" style="width:110px;padding:4px 6px;" />
+                    </label>
+                    <label style="display:flex;align-items:center;gap:6px;"><input id="${cid}_sfp" type="checkbox" ${m.disable_sfp_on_start !== false ? 'checked' : ''} /> 启动时自动关闭展锐硬件转发 (SFP=0)</label>
+                    <label style="display:flex;align-items:center;gap:6px;"><input id="${cid}_inbound" type="checkbox" ${m.allow_inbound_port !== false ? 'checked' : ''} /> 服务端模式自动放行 ListenPort UDP 入站 (IPv4/IPv6)</label>
+                    <label style="display:flex;align-items:center;gap:6px;"><input id="${cid}_ddns" type="checkbox" ${m.ddns_watch !== false ? 'checked' : ''} /> 启用域名 Endpoint 失联自动重解析 (DDNS保活)</label>
+                    <label style="display:flex;align-items:center;gap:6px;"><input id="${cid}_nosnat" type="checkbox" ${m.disable_snat === true ? 'checked' : ''} /> 禁用热点转发 SNAT (仅 Site-to-Site 双向路由需要)</label>
+                    <label style="display:flex;align-items:center;gap:6px;"><input id="${cid}_dnsred" type="checkbox" ${m.hotspot_dns_redirect === true ? 'checked' : ''} /> 热点 DNS 重定向至配置中的第一个 DNS 服务器</label>
+                </div>
+                <div style="display:flex;gap:8px;justify-content:flex-end;">
+                    <button id="${cid}_save" style="background:var(--dark-btn-color-active);">保存设置</button>
+                    <button id="${cid}_close">取消</button>
+                </div>
+            </div>
+        `);
+        const q = (id) => el.querySelector(`#${cid}_${id}`);
+        q('close').onclick = () => close();
+        q('save').onclick = async () => {
+            const mtuVal = Math.max(1200, Math.min(1500, parseInt(q('mtu').value, 10) || 1380));
+            const ddnsInt = Math.max(15, Math.min(3600, parseInt(q('ddns_int').value, 10) || 60));
+            const content = [
+                `WG_MODE="${q('mode').value}"`,
+                `WG_IFACE="wg0"`,
+                `DEFAULT_MTU="${mtuVal}"`,
+                `WG_TABLE="51820"`,
+                `WG_FWMARK="51820"`,
+                `DISABLE_SFP_ON_START="${q('sfp').checked ? 'true' : 'false'}"`,
+                `DISABLE_SNAT="${q('nosnat').checked ? 'true' : 'false'}"`,
+                `HOTSPOT_DNS_REDIRECT="${q('dnsred').checked ? 'true' : 'false'}"`,
+                `ALLOW_INBOUND_PORT="${q('inbound').checked ? 'true' : 'false'}"`,
+                `DDNS_WATCH="${q('ddns').checked ? 'true' : 'false'}"`,
+                `DDNS_INTERVAL="${ddnsInt}"`,
+                `DDNS_STALE_SEC="180"`,
+                '',
+            ].join('\n');
+            try {
+                await uploadTextToDevice(content, 'settings.conf', SETTINGS_FILE, '644');
+                toast('高级设置已保存，重启 WireGuard 后生效', 'green', 3500);
+                close();
+                await refreshStatus();
+            } catch (err) {
+                toast(`保存失败：${err.message || err}`, 'red');
+            }
+        };
+    };
+
+    // ===== 🩺 网络诊断弹窗 =====
+    $('#wg_btn_diag').onclick = async () => {
+        if (!(await requireRoot())) return;
+        const cid = 'wg_diag_' + randId();
+        const { el, close } = createFixedToast(cid, `
+            <div style="pointer-events:all;width:88vw;max-width:740px;font-size:12px;">
+                <div class="title" style="margin:0 0 8px 0;">🩺 WireGuard 网络与路由诊断</div>
+                <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px;">
+                    <input id="${cid}_target" type="text" placeholder="输入对端隧道 IP 或域名，如 10.66.66.1" style="flex:1 1 200px;padding:6px;" />
+                    <button id="${cid}_ping">Ping 测试</button>
+                    <button id="${cid}_full" style="background:var(--dark-btn-color-active);">拉取完整诊断快照</button>
+                </div>
+                <pre id="${cid}_out" style="margin:0 0 8px 0;max-height:380px;min-height:140px;overflow:auto;background:#000;color:#4ade80;padding:8px;border-radius:6px;font-family:monospace;font-size:11.5px;white-space:pre-wrap;word-break:break-all;">点击上方按钮执行诊断...</pre>
+                <div style="text-align:right;"><button id="${cid}_close">关闭</button></div>
+            </div>
+        `);
+        const q = (id) => el.querySelector(`#${cid}_${id}`);
+        q('close').onclick = () => close();
+        q('full').onclick = async () => {
+            q('out').textContent = '正在采集内核、接口、ip rule、路由表与防火墙规则...';
+            const r = await runShellWithRoot(`${SVC} diag`, 15000);
+            q('out').textContent = r.content || '无输出';
+        };
+        const runPing = async () => {
+            const tgt = q('target').value.trim().replace(/[^a-zA-Z0-9.:_-]/g, '');
+            if (!tgt) return toast('请输入有效的 IP 或域名', 'red');
+            q('out').textContent = `正在通过 WireGuard Ping ${tgt} (4 个包)...`;
+            const r = await runShellWithRoot(`${SVC} ping "${tgt}"`, 20000);
+            q('out').textContent = r.content || 'Ping 无输出';
+        };
+        q('ping').onclick = runPing;
+        q('target').addEventListener('keypress', (e) => { if (e.key === 'Enter') runPing(); });
+    };
+
+    // ===== 卸载（3次确认）=====
+    let uninstallClicks = 0;
+    let uninstallResetTimer = null;
+    $('#wg_btn_uninstall').onclick = async () => {
+        if (!(await requireRoot())) return;
+        uninstallClicks++;
+        if (uninstallResetTimer) clearTimeout(uninstallResetTimer);
+        uninstallResetTimer = setTimeout(() => { uninstallClicks = 0; }, 3000);
+        if (uninstallClicks < 3) {
+            return toast(`再点击 ${3 - uninstallClicks} 次确认彻底卸载 WireGuard`, 'orange', 2500);
+        }
+        uninstallClicks = 0;
+        toast('正在停止并卸载 WireGuard...', 'red', 4000);
+        await runShellWithRoot(`${SVC} stop 2>/dev/null || true`, 15000);
+        await runShellWithRoot(`rm -rf "${MOD_DIR}" && sed -i '/kano_wireguard/d' "${BOOT_SH}" 2>/dev/null`, 15000);
+        toast('WireGuard 已彻底卸载', 'green', 4000);
+        confEditor.value = '';
+        logView.value = '';
+        await refreshInstallState();
+    };
+
+    // ===== 初始化折叠系统与生命周期清理 =====
+    if (typeof collapseGen === 'function') {
+        collapseGen('#collapse_wg_btn', '#collapse_kano_wg', COLLAPSE_KEY, (newVal) => {
+            if (newVal === 'open') {
+                refreshInstallState();
+            } else {
+                stopPolling();
+            }
+        });
+    }
+
+    const onVisibilityChange = () => {
+        if (!document.hidden && state.installed) {
+            const col = document.querySelector('#collapse_kano_wg');
+            if (col && col.dataset.name === 'open') {
+                refreshStatus();
+                scheduleNextPoll();
+            }
+        } else {
+            stopPolling();
+        }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+
+    window.__KANO_WG_CLEANUP__ = () => {
+        state.destroyed = true;
+        stopPolling();
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+    window.addEventListener('beforeunload', window.__KANO_WG_CLEANUP__);
+
+    // 若上次折叠状态为展开，自动加载一次
+    if (localStorage.getItem(COLLAPSE_KEY) === 'open') {
+        await refreshInstallState();
+    } else {
+        // 延迟轻量探测一次，仅用于就绪状态
+        setTimeout(() => {
+            const col = document.querySelector('#collapse_kano_wg');
+            if (col && col.dataset.name === 'open') refreshInstallState();
+        }, 800);
+    }
 })();
 //</script>
