@@ -1,0 +1,35 @@
+# ============================================================
+# UFI-TOOLS WireGuard 客户端配置示例 (搭配 OpenWrt WireGuard 服务端)
+# 提示：你可以直接把 OpenWrt LuCI 导出的客户端 .conf 粘贴到这里保存！
+# ============================================================
+
+[Interface]
+# 本机(U30 Air)私钥 —— 可在面板点击「生成密钥」一键生成
+PrivateKey = REPLACE_WITH_CLIENT_PRIVATE_KEY
+
+# OpenWrt 分配给 U30 Air 的隧道虚拟 IP
+Address = 10.66.0.2/24
+
+# 可选：MTU (5G 蜂窝链路建议 1400 或 1420，插件已内置 TCP MSS Clamping)
+MTU = 1420
+
+# 可选：DNS (仅作记录，默认不劫持系统 DNS)
+# DNS = 192.168.1.1
+
+[Peer]
+# OpenWrt WireGuard 服务端公钥
+PublicKey = REPLACE_WITH_OPENWRT_SERVER_PUBLIC_KEY
+
+# 可选：预共享密钥 (如 OpenWrt 端启用了 PresharedKey 则填写)
+# PresharedKey = REPLACE_WITH_PRESHARED_KEY
+
+# OpenWrt 公网地址或 DDNS 域名:端口 (支持 IPv4、纯 IPv6 [240e:...]:51820 或双栈 DDNS 域名)
+Endpoint = your-openwrt-ddns.example.com:51820
+
+# 允许通过隧道的网段：
+# - 仅访问 OpenWrt 内网 (子网分流)：例如 10.66.0.0/24, 192.168.1.0/24
+# - 全部流量走 OpenWrt 出口 (或随时在面板切换子网/全局)：0.0.0.0/0
+AllowedIPs = 10.66.0.0/24, 192.168.1.0/24
+
+# 蜂窝网络处于运营商 NAT 后，客户端务必保持 25 秒心跳保活
+PersistentKeepalive = 25

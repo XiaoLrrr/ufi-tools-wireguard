@@ -1,0 +1,17 @@
+# Build outputs (published via GitHub Releases)
+dist/
+*.exe
+*.zip
+wg-ufi
+wg-ufi-*
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Local private test configs (never commit real private keys!)
+*.local.conf
+wg0.conf
+!device/wg0.conf.example
