@@ -43,7 +43,17 @@ type InterfaceStatus struct {
 	Error        string       `json:"error,omitempty"`
 }
 
-func buildPeerConfigs(cfg *WGConfig, dnsTimeout time.Duration) ([]wgtypes.PeerConfig, error) {
+func effectiveFwMark(cfg *WGConfig, defaultFwMark int) int {
+	if cfg.FwMarkOff {
+		return 0
+	}
+	if cfg.FwMark != nil {
+		return int(*cfg.FwMark)
+	}
+	return defaultFwMark
+}
+
+func buildPeerConfigs(cfg *WGConfig, dnsTimeout time.Duration, fwmark int) ([]wgtypes.PeerConfig, error) {
 	var peers []wgtypes.PeerConfig
 	for _, p := range cfg.Peers {
 		pub, err := wgtypes.ParseKey(p.PublicKey)
@@ -62,7 +72,7 @@ func buildPeerConfigs(cfg *WGConfig, dnsTimeout time.Duration) ([]wgtypes.PeerCo
 			pc.PresharedKey = &psk
 		}
 		if p.Endpoint != "" {
-			udpAddr, err := resolveEndpoint(p.Endpoint, dnsTimeout)
+			udpAddr, err := resolveEndpoint(p.Endpoint, dnsTimeout, fwmark)
 			if err != nil {
 				return nil, err
 			}
@@ -95,7 +105,8 @@ func applyKernelConfig(iface string, cfg *WGConfig, defaultFwMark int) error {
 	if err != nil {
 		return err
 	}
-	peers, err := buildPeerConfigs(cfg, 6*time.Second)
+	fm := effectiveFwMark(cfg, defaultFwMark)
+	peers, err := buildPeerConfigs(cfg, 6*time.Second, fm)
 	if err != nil {
 		return err
 	}
@@ -110,10 +121,6 @@ func applyKernelConfig(iface string, cfg *WGConfig, defaultFwMark int) error {
 		wc.ListenPort = &lp
 	}
 	if !cfg.FwMarkOff {
-		fm := defaultFwMark
-		if cfg.FwMark != nil {
-			fm = int(*cfg.FwMark)
-		}
 		wc.FirewallMark = &fm
 	}
 	return c.ConfigureDevice(iface, wc)
@@ -200,7 +207,8 @@ func sendUAPI(sockPath, payload string) (string, error) {
 }
 
 func applyUAPIConfig(sockPath string, cfg *WGConfig, defaultFwMark int) error {
-	peers, err := buildPeerConfigs(cfg, 6*time.Second)
+	fm := effectiveFwMark(cfg, defaultFwMark)
+	peers, err := buildPeerConfigs(cfg, 6*time.Second, fm)
 	if err != nil {
 		return err
 	}

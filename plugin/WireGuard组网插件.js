@@ -309,7 +309,7 @@
                         <input id="wg_zip_file_input" type="file" accept=".zip" style="display:none;" />
                     </div>
                     <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-top:4px;">
-                        <input id="wg_download_url_input" type="text" value="https://github.com/XiaoLrrr/ufi-tools-wireguard/releases/download/v2.0.0/kano_wireguard.zip" placeholder="或填入 kano_wireguard.zip 直链 URL 在线下载安装" style="flex:1 1 240px;padding:6px 8px;font-size:12px;" />
+                        <input id="wg_download_url_input" type="text" value="https://github.com/XiaoLrrr/ufi-tools-wireguard/releases/download/v2.0.1/kano_wireguard.zip" placeholder="或填入 kano_wireguard.zip 直链 URL 在线下载安装" style="flex:1 1 240px;padding:6px 8px;font-size:12px;" />
                         <button id="wg_url_install_btn" class="btn">🌐 URL 在线安装</button>
                     </div>
                 </div>
@@ -1059,7 +1059,7 @@
                     </label>
                     <label style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
                         <span>默认 MTU (配置未指定时)</span>
-                        <input id="${cid}_mtu" type="number" min="1200" max="1500" value="${esc(m.default_mtu || '1380')}" style="width:110px;padding:4px 6px;" />
+                        <input id="${cid}_mtu" type="number" min="1200" max="1500" value="${esc(m.default_mtu || '1280')}" style="width:110px;padding:4px 6px;" />
                     </label>
                     <label style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
                         <span>DDNS 保活检查间隔 (秒)</span>
@@ -1068,8 +1068,10 @@
                     <label style="display:flex;align-items:center;gap:6px;"><input id="${cid}_sfp" type="checkbox" ${m.disable_sfp_on_start !== false ? 'checked' : ''} /> 启动时自动关闭展锐硬件转发 (SFP=0)</label>
                     <label style="display:flex;align-items:center;gap:6px;"><input id="${cid}_inbound" type="checkbox" ${m.allow_inbound_port !== false ? 'checked' : ''} /> 服务端模式自动放行 ListenPort UDP 入站 (IPv4/IPv6)</label>
                     <label style="display:flex;align-items:center;gap:6px;"><input id="${cid}_ddns" type="checkbox" ${m.ddns_watch !== false ? 'checked' : ''} /> 启用域名 Endpoint 失联自动重解析 (DDNS保活)</label>
+                    <label style="display:flex;align-items:center;gap:6px;"><input id="${cid}_dnsred" type="checkbox" ${m.hotspot_dns_redirect !== false ? 'checked' : ''} /> 热点 DNS 重定向至隧道 DNS（防污染 / 适配 OpenClash Fake-IP）</label>
+                    <label style="display:flex;align-items:center;gap:6px;"><input id="${cid}_blockv6" type="checkbox" ${m.block_hotspot_ipv6 !== false ? 'checked' : ''} /> 全局 IPv4 出口模式下阻断热点 IPv6 绕行泄露</label>
+                    <label style="display:flex;align-items:center;gap:6px;"><input id="${cid}_v6def" type="checkbox" ${m.ipv6_default_route === true ? 'checked' : ''} /> 启用 IPv6 隧道默认路由 ::/0（仅双栈隧道需要）</label>
                     <label style="display:flex;align-items:center;gap:6px;"><input id="${cid}_nosnat" type="checkbox" ${m.disable_snat === true ? 'checked' : ''} /> 禁用热点转发 SNAT (仅 Site-to-Site 双向路由需要)</label>
-                    <label style="display:flex;align-items:center;gap:6px;"><input id="${cid}_dnsred" type="checkbox" ${m.hotspot_dns_redirect === true ? 'checked' : ''} /> 热点 DNS 重定向至配置中的第一个 DNS 服务器</label>
                 </div>
                 <div style="display:flex;gap:8px;justify-content:flex-end;">
                     <button id="${cid}_save" style="background:var(--dark-btn-color-active);">保存设置</button>
@@ -1080,7 +1082,7 @@
         const q = (id) => el.querySelector(`#${cid}_${id}`);
         q('close').onclick = () => close();
         q('save').onclick = async () => {
-            const mtuVal = Math.max(1200, Math.min(1500, parseInt(q('mtu').value, 10) || 1380));
+            const mtuVal = Math.max(1200, Math.min(1500, parseInt(q('mtu').value, 10) || 1280));
             const ddnsInt = Math.max(15, Math.min(3600, parseInt(q('ddns_int').value, 10) || 60));
             const content = [
                 `WG_MODE="${q('mode').value}"`,
@@ -1091,6 +1093,8 @@
                 `DISABLE_SFP_ON_START="${q('sfp').checked ? 'true' : 'false'}"`,
                 `DISABLE_SNAT="${q('nosnat').checked ? 'true' : 'false'}"`,
                 `HOTSPOT_DNS_REDIRECT="${q('dnsred').checked ? 'true' : 'false'}"`,
+                `IPV6_DEFAULT_ROUTE="${q('v6def').checked ? 'true' : 'false'}"`,
+                `BLOCK_HOTSPOT_IPV6="${q('blockv6').checked ? 'true' : 'false'}"`,
                 `ALLOW_INBOUND_PORT="${q('inbound').checked ? 'true' : 'false'}"`,
                 `DDNS_WATCH="${q('ddns').checked ? 'true' : 'false'}"`,
                 `DDNS_INTERVAL="${ddnsInt}"`,

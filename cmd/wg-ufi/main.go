@@ -15,7 +15,7 @@ import (
 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 )
 
-const appVersion = "1.0.0"
+const appVersion = "2.0.1"
 
 func writeJSON(v any) {
 	enc := json.NewEncoder(os.Stdout)
@@ -266,6 +266,7 @@ func main() {
 		iface := fs.String("iface", "wg0", "接口名")
 		confPath := fs.String("conf", "", "配置文件路径")
 		uapi := fs.String("uapi", "", "用户态模式 UAPI Socket 路径")
+		fwmark := fs.Int("fwmark", 51820, "默认 FwMark 值（防回环）")
 		staleSec := fs.Int64("stale-sec", 180, "握手超时阈值（秒）")
 		_ = fs.Parse(args)
 		if *confPath == "" {
@@ -275,6 +276,7 @@ func main() {
 		if err != nil {
 			fail("解析配置失败: %v", err)
 		}
+		effMark := effectiveFwMark(cfg, *fwmark)
 		var st *InterfaceStatus
 		useUAPI := false
 		if *uapi != "" {
@@ -314,7 +316,7 @@ func main() {
 			if live.LastHandshakeUnix > 0 && live.LastHandshakeAgoS < *staleSec {
 				continue // Healthy handshake
 			}
-			resolved, err := resolveEndpoint(pc.Endpoint, 5*time.Second)
+			resolved, err := resolveEndpoint(pc.Endpoint, 5*time.Second, effMark)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "ddns: 解析 %s 失败: %v\n", pc.Endpoint, err)
 				continue

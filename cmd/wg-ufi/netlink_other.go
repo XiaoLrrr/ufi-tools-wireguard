@@ -2,7 +2,10 @@
 
 package main
 
-import "fmt"
+import (
+	"fmt"
+	"syscall"
+)
 
 func createKernelWireGuardLink(iface string) error {
 	return fmt.Errorf("createKernelWireGuardLink 仅支持 Linux")
@@ -18,4 +21,8 @@ func probeKernelWireGuard(testCreate bool) (bool, string) {
 
 func probeTunPath() string {
 	return ""
+}
+
+func socketMarkControl(fwmark int) func(network, address string, c syscall.RawConn) error {
+	return nil
 }

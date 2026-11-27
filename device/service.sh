@@ -27,6 +27,7 @@ PRIO_IIF=105
 PRIO_LAN=1042
 PRIO_SUBNET=1046
 PRIO_FWMARK=5242
+PRIO_FWMARK_GUARD=5243
 PRIO_DEFAULT=5252
 
 export PATH="/system/bin:/system/xbin:$PATH"
@@ -35,12 +36,14 @@ mkdir -p "$BIN_DIR" "$CONF_DIR" "$FLAG_DIR" "$RUN_DIR" 2>/dev/null
 # Defaults (overridden by settings.conf)
 WG_MODE="auto"
 WG_IFACE="wg0"
-DEFAULT_MTU="1380"
+DEFAULT_MTU="1280"
 WG_TABLE="51820"
 WG_FWMARK="51820"
 DISABLE_SFP_ON_START="true"
 DISABLE_SNAT="false"
-HOTSPOT_DNS_REDIRECT="false"
+HOTSPOT_DNS_REDIRECT="true"
+IPV6_DEFAULT_ROUTE="false"
+BLOCK_HOTSPOT_IPV6="true"
 ALLOW_INBOUND_PORT="true"
 DDNS_WATCH="true"
 DDNS_INTERVAL="60"
@@ -199,6 +202,7 @@ clear_routing_rules() {
     clear_priority_rules "$PRIO_LAN"
     clear_priority_rules "$PRIO_SUBNET"
     clear_priority_rules "$PRIO_FWMARK"
+    clear_priority_rules "$PRIO_FWMARK_GUARD"
     clear_priority_rules "$PRIO_DEFAULT"
     ip route flush table "$WG_TABLE" 2>/dev/null
     ip -6 route flush table "$WG_TABLE" 2>/dev/null
@@ -231,6 +235,11 @@ clear_firewall_chains() {
     ip6tables -w -D FORWARD -j WG_HOTSPOT 2>/dev/null
     ip6tables -w -F WG_HOTSPOT 2>/dev/null
     ip6tables -w -X WG_HOTSPOT 2>/dev/null
+
+    ip6tables -w -D INPUT -j WG_DNS6 2>/dev/null
+    ip6tables -w -D FORWARD -j WG_DNS6 2>/dev/null
+    ip6tables -w -F WG_DNS6 2>/dev/null
+    ip6tables -w -X WG_DNS6 2>/dev/null
 
     ip6tables -w -t nat -D POSTROUTING -j WG_NAT 2>/dev/null
     ip6tables -w -t nat -F WG_NAT 2>/dev/null
@@ -275,6 +284,7 @@ apply_inbound_port_rules() {
 apply_hotspot_rules() {
     _mode="$1"  # 1=enable, 0=disable
     _dns_v4="$2"
+    _block_v6_fwd="$3"
 
     # Clean previous hotspot chains first
     iptables -w -D FORWARD -j WG_HOTSPOT 2>/dev/null
@@ -297,6 +307,11 @@ apply_hotspot_rules() {
     ip6tables -w -F WG_HOTSPOT 2>/dev/null
     ip6tables -w -X WG_HOTSPOT 2>/dev/null
 
+    ip6tables -w -D INPUT -j WG_DNS6 2>/dev/null
+    ip6tables -w -D FORWARD -j WG_DNS6 2>/dev/null
+    ip6tables -w -F WG_DNS6 2>/dev/null
+    ip6tables -w -X WG_DNS6 2>/dev/null
+
     ip6tables -w -t nat -D POSTROUTING -j WG_NAT 2>/dev/null
     ip6tables -w -t nat -F WG_NAT 2>/dev/null
     ip6tables -w -t nat -X WG_NAT 2>/dev/null
@@ -312,6 +327,8 @@ apply_hotspot_rules() {
 
     echo 1 > /proc/sys/net/ipv4/ip_forward 2>/dev/null
     echo 1 > /proc/sys/net/ipv6/conf/all/forwarding 2>/dev/null
+
+    _lan=$(detect_lan_iface)
 
     # IPv4 FORWARD + NAT + MSS clamping
     iptables -w -N WG_HOTSPOT 2>/dev/null
@@ -333,9 +350,8 @@ apply_hotspot_rules() {
     iptables -w -t mangle -A WG_MSS -i "$WG_IFACE" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null
     iptables -w -t mangle -I FORWARD 1 -j WG_MSS
 
-    # Optional Hotspot DNS DNAT to first WireGuard DNS
+    # Optional Hotspot DNS DNAT to first WireGuard IPv4 DNS (+ reject IPv6 DNS on LAN to prevent carrier DNS leak/pollution)
     if [ "$HOTSPOT_DNS_REDIRECT" = "true" ] && [ -n "$_dns_v4" ]; then
-        _lan=$(detect_lan_iface)
         _first_dns=$(echo "$_dns_v4" | awk '{print $1}')
         if [ -n "$_lan" ] && [ -n "$_first_dns" ]; then
             iptables -w -t nat -N WG_DNS 2>/dev/null
@@ -343,23 +359,29 @@ apply_hotspot_rules() {
             iptables -w -t nat -A WG_DNS -i "$_lan" -p udp --dport 53 -j DNAT --to-destination "${_first_dns}:53"
             iptables -w -t nat -A WG_DNS -i "$_lan" -p tcp --dport 53 -j DNAT --to-destination "${_first_dns}:53"
             iptables -w -t nat -I PREROUTING 1 -j WG_DNS
-            log_msg "已启用热点 DNS 重定向: $_lan:53 -> ${_first_dns}:53"
+
+            ip6tables -w -N WG_DNS6 2>/dev/null
+            ip6tables -w -F WG_DNS6 2>/dev/null
+            ip6tables -w -A WG_DNS6 -i "$_lan" -p tcp --dport 53 -j REJECT --reject-with tcp-reset 2>/dev/null || \
+                ip6tables -w -A WG_DNS6 -i "$_lan" -p tcp --dport 53 -j REJECT 2>/dev/null
+            ip6tables -w -A WG_DNS6 -i "$_lan" -p udp --dport 53 -j REJECT 2>/dev/null
+            ip6tables -w -I INPUT 1 -j WG_DNS6 2>/dev/null
+            ip6tables -w -I FORWARD 1 -j WG_DNS6 2>/dev/null
+            log_msg "已启用热点 DNS 重定向: $_lan:53 -> ${_first_dns}:53 (并拦截热点 IPv6 DNS 防泄露)"
         fi
     fi
 
-    # IPv6 FORWARD + MSS clamping (+ optional NAT if supported)
+    # IPv6 FORWARD + MSS clamping (+ block hotspot IPv6 cellular bypass in pure IPv4 global proxy mode)
     ip6tables -w -N WG_HOTSPOT 2>/dev/null
     ip6tables -w -F WG_HOTSPOT 2>/dev/null
     ip6tables -w -A WG_HOTSPOT -i "$WG_IFACE" -j ACCEPT 2>/dev/null
     ip6tables -w -A WG_HOTSPOT -o "$WG_IFACE" -j ACCEPT 2>/dev/null
-    ip6tables -w -I FORWARD 1 -j WG_HOTSPOT 2>/dev/null
-
-    if [ "$DISABLE_SNAT" != "true" ]; then
-        ip6tables -w -t nat -N WG_NAT 2>/dev/null
-        ip6tables -w -t nat -F WG_NAT 2>/dev/null
-        ip6tables -w -t nat -A WG_NAT -o "$WG_IFACE" -j MASQUERADE 2>/dev/null && \
-            ip6tables -w -t nat -I POSTROUTING 1 -j WG_NAT 2>/dev/null
+    if [ "$_block_v6_fwd" = "1" ] && [ -n "$_lan" ]; then
+        ip6tables -w -A WG_HOTSPOT -i "$_lan" ! -o "$_lan" -p tcp -j REJECT --reject-with tcp-reset 2>/dev/null || true
+        ip6tables -w -A WG_HOTSPOT -i "$_lan" ! -o "$_lan" -j REJECT 2>/dev/null
+        log_msg "已启用全局模式热点 IPv6 防绕行保护 ($_lan -> WAN REJECT 快速回退 IPv4)"
     fi
+    ip6tables -w -I FORWARD 1 -j WG_HOTSPOT 2>/dev/null
 
     ip6tables -w -t mangle -N WG_MSS 2>/dev/null
     ip6tables -w -t mangle -F WG_MSS 2>/dev/null
@@ -367,7 +389,7 @@ apply_hotspot_rules() {
     ip6tables -w -t mangle -A WG_MSS -i "$WG_IFACE" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null
     ip6tables -w -t mangle -I FORWARD 1 -j WG_MSS 2>/dev/null
 
-    log_msg "热点转发规则已启用 (SNAT=$([ "$DISABLE_SNAT" = "true" ] && echo off || echo on), TCPMSS=on)"
+    log_msg "热点转发规则已启用 (SNAT=$([ "$DISABLE_SNAT" = "true" ] && echo off || echo on), TCPMSS=on, BlockV6=${_block_v6_fwd:-0})"
 }
 
 stop_ddns_watch() {
@@ -399,9 +421,9 @@ run_ddns_watch_loop() {
         sleep "${DDNS_INTERVAL:-60}"
         is_iface_up || break
         if [ "$_mode" = "userspace" ] && [ -S "$UAPI_SOCK" ]; then
-            _out=$("$BIN" refresh-endpoints --iface "$WG_IFACE" --conf "$_conf" --uapi "$UAPI_SOCK" --stale-sec "${DDNS_STALE_SEC:-180}" 2>&1)
+            _out=$("$BIN" refresh-endpoints --iface "$WG_IFACE" --conf "$_conf" --uapi "$UAPI_SOCK" --fwmark "$WG_FWMARK" --stale-sec "${DDNS_STALE_SEC:-180}" 2>&1)
         else
-            _out=$("$BIN" refresh-endpoints --iface "$WG_IFACE" --conf "$_conf" --stale-sec "${DDNS_STALE_SEC:-180}" 2>&1)
+            _out=$("$BIN" refresh-endpoints --iface "$WG_IFACE" --conf "$_conf" --fwmark "$WG_FWMARK" --stale-sec "${DDNS_STALE_SEC:-180}" 2>&1)
         fi
         case "$_out" in
             *"updated peer"*|*"失败"*)
@@ -446,7 +468,7 @@ start() {
     # Decide MTU
     _use_mtu="$DEFAULT_MTU"
     [ -n "$CONF_MTU" ] && [ "$CONF_MTU" -gt 0 ] 2>/dev/null && _use_mtu="$CONF_MTU"
-    [ -z "$_use_mtu" ] && _use_mtu="1380"
+    [ -z "$_use_mtu" ] && _use_mtu="1280"
 
     # Decide effective FwMark & Table (config overrides settings.conf when explicitly specified)
     _eff_fwmark="$WG_FWMARK"
@@ -521,21 +543,8 @@ start() {
     done
     ip link set dev "$WG_IFACE" mtu "$_use_mtu" up
 
-    # Apply WireGuard cryptographic config & peers
-    if [ "$_actual_mode" = "userspace" ]; then
-        _apply_out=$("$BIN" apply --iface "$WG_IFACE" --conf "$_conf" --uapi "$UAPI_SOCK" --fwmark "$_eff_fwmark" 2>&1)
-    else
-        _apply_out=$("$BIN" apply --iface "$WG_IFACE" --conf "$_conf" --fwmark "$_eff_fwmark" 2>&1)
-    fi
-    if [ $? -ne 0 ]; then
-        log_msg "下发 WireGuard 配置失败: $_apply_out"
-        stop >/dev/null 2>&1
-        echo "下发配置失败: $_apply_out"
-        return 1
-    fi
-    log_msg "配置下发成功: $_apply_out"
-
-    # Setup Android policy routing (unless Table = off)
+    # Pre-install base policy rules BEFORE wg-ufi apply so SO_MARK DNS queries exit cellular WAN cleanly
+    _wan_tbl=""
     if [ "$CONF_TABLE" != "off" ]; then
         clear_routing_rules
         _wan_tbl=$(detect_wan_table)
@@ -550,36 +559,66 @@ start() {
             ip rule add to "$_lan_cidr" lookup main priority "$PRIO_LAN" 2>/dev/null
         done
 
-        # 3. Route WireGuard encrypted outer UDP packets directly to real cellular WAN table via FwMark
+        # 3. Route WireGuard encrypted outer UDP packets & SO_MARK DDNS queries directly to cellular WAN table
         if [ "$CONF_FWMARK_OFF" != "1" ] && [ -n "$_eff_fwmark" ] && [ "$_eff_fwmark" -gt 0 ] 2>/dev/null; then
             ip rule add fwmark "$_eff_fwmark" lookup "$_wan_tbl" priority "$PRIO_FWMARK" 2>/dev/null
+            ip rule add fwmark "$_eff_fwmark" unreachable priority "$PRIO_FWMARK_GUARD" 2>/dev/null
             ip -6 rule add fwmark "$_eff_fwmark" lookup "$_wan_tbl" priority "$PRIO_FWMARK" 2>/dev/null
-            log_msg "策略路由: fwmark $_eff_fwmark -> table $_wan_tbl (prio $PRIO_FWMARK)"
+            ip -6 rule add fwmark "$_eff_fwmark" unreachable priority "$PRIO_FWMARK_GUARD" 2>/dev/null
+            log_msg "策略路由: fwmark $_eff_fwmark -> table $_wan_tbl (prio $PRIO_FWMARK, guard $PRIO_FWMARK_GUARD)"
         fi
+    fi
 
-        # 4. Populate route table & rules for AllowedIPs
+    # Apply WireGuard cryptographic config & peers
+    if [ "$_actual_mode" = "userspace" ]; then
+        _apply_out=$("$BIN" apply --iface "$WG_IFACE" --conf "$_conf" --uapi "$UAPI_SOCK" --fwmark "$_eff_fwmark" 2>&1)
+    else
+        _apply_out=$("$BIN" apply --iface "$WG_IFACE" --conf "$_conf" --fwmark "$_eff_fwmark" 2>&1)
+    fi
+    if [ $? -ne 0 ]; then
+        log_msg "下发 WireGuard 配置失败: $_apply_out"
+        stop >/dev/null 2>&1
+        echo "下发配置失败: $_apply_out"
+        return 1
+    fi
+    log_msg "配置下发成功: $_apply_out"
+
+    # 4. Populate route table & rules for AllowedIPs (unless Table = off)
+    _active_v6_default="0"
+    if [ "$CONF_TABLE" != "off" ]; then
         if [ "$CONF_HAS_DEFAULT_V4" = "1" ]; then
             ip -4 route replace default dev "$WG_IFACE" table "$_eff_table" 2>/dev/null
-            ip -4 rule add not fwmark "$_eff_fwmark" lookup "$_eff_table" priority "$PRIO_DEFAULT" 2>/dev/null
+            ip -4 rule add from all lookup "$_eff_table" priority "$PRIO_DEFAULT" 2>/dev/null
             log_msg "已启用 IPv4 全局出口路由 (table $_eff_table, prio $PRIO_DEFAULT, LAN 已保护)"
         else
             for _c4 in $CONF_ALLOWED_V4; do
                 ip -4 route replace "$_c4" dev "$WG_IFACE" table "$_eff_table" 2>/dev/null
                 ip -4 rule add to "$_c4" lookup "$_eff_table" priority "$PRIO_SUBNET" 2>/dev/null
             done
+            if [ "$HOTSPOT_DNS_REDIRECT" = "true" ] && [ -n "$CONF_DNS_V4" ]; then
+                _first_dns=$(echo "$CONF_DNS_V4" | awk '{print $1}')
+                if [ -n "$_first_dns" ]; then
+                    ip -4 route replace "${_first_dns}/32" dev "$WG_IFACE" table "$_eff_table" 2>/dev/null
+                    ip -4 rule add to "${_first_dns}/32" lookup "$_eff_table" priority "$PRIO_SUBNET" 2>/dev/null
+                fi
+            fi
             [ -n "$CONF_ALLOWED_V4" ] && log_msg "已配置 IPv4 子网路由: $CONF_ALLOWED_V4"
         fi
 
-        if [ "$CONF_HAS_DEFAULT_V6" = "1" ]; then
+        if [ "$CONF_HAS_DEFAULT_V6" = "1" ] && [ -n "$CONF_ADDRS_V6" ] && [ "$IPV6_DEFAULT_ROUTE" = "true" ]; then
+            _active_v6_default="1"
             ip -6 route replace default dev "$WG_IFACE" table "$_eff_table" 2>/dev/null
-            ip -6 rule add not fwmark "$_eff_fwmark" lookup "$_eff_table" priority "$PRIO_DEFAULT" 2>/dev/null
+            ip -6 rule add from all lookup "$_eff_table" priority "$PRIO_DEFAULT" 2>/dev/null
             log_msg "已启用 IPv6 全局出口路由 (table $_eff_table, prio $PRIO_DEFAULT)"
         else
+            if [ "$CONF_HAS_DEFAULT_V6" = "1" ]; then
+                log_msg "已跳过 ::/0 隧道默认路由 (纯 IPv4 隧道或未开启 IPV6_DEFAULT_ROUTE，避免黑洞卡顿)"
+            fi
             for _c6 in $CONF_ALLOWED_V6; do
+                [ "$_c6" = "::/0" ] && continue
                 ip -6 route replace "$_c6" dev "$WG_IFACE" table "$_eff_table" 2>/dev/null
                 ip -6 rule add to "$_c6" lookup "$_eff_table" priority "$PRIO_SUBNET" 2>/dev/null
             done
-            [ -n "$CONF_ALLOWED_V6" ] && log_msg "已配置 IPv6 子网路由: $CONF_ALLOWED_V6"
         fi
 
         ip route flush cache 2>/dev/null
@@ -592,7 +631,11 @@ start() {
 
     # 6. Hotspot forwarding (if enabled)
     if [ -f "$AP_ACCESS_FLAG" ]; then
-        apply_hotspot_rules 1 "$CONF_DNS_V4"
+        _block_v6_fwd="0"
+        if [ "$BLOCK_HOTSPOT_IPV6" = "true" ] && [ "$CONF_HAS_DEFAULT_V4" = "1" ] && [ "$_active_v6_default" != "1" ]; then
+            _block_v6_fwd="1"
+        fi
+        apply_hotspot_rules 1 "$CONF_DNS_V4" "$_block_v6_fwd"
     fi
 
     # 7. Start DDNS endpoint watcher if any peer uses a domain endpoint
@@ -652,18 +695,25 @@ toggle_hotspot() {
         if is_iface_up; then
             _conf=$(get_active_conf)
             _dns_v4=""
+            _block_v6_fwd="0"
             if [ -f "$_conf" ]; then
                 _parsed=$("$BIN" parse-conf --conf "$_conf" --sh 2>/dev/null)
-                [ $? -eq 0 ] && eval "$_parsed" && _dns_v4="$CONF_DNS_V4"
+                if [ $? -eq 0 ]; then
+                    eval "$_parsed"
+                    _dns_v4="$CONF_DNS_V4"
+                    _v6_def="0"
+                    [ "$CONF_HAS_DEFAULT_V6" = "1" ] && [ -n "$CONF_ADDRS_V6" ] && [ "$IPV6_DEFAULT_ROUTE" = "true" ] && _v6_def="1"
+                    [ "$BLOCK_HOTSPOT_IPV6" = "true" ] && [ "$CONF_HAS_DEFAULT_V4" = "1" ] && [ "$_v6_def" != "1" ] && _block_v6_fwd="1"
+                fi
             fi
-            apply_hotspot_rules 1 "$_dns_v4"
+            apply_hotspot_rules 1 "$_dns_v4" "$_block_v6_fwd"
             echo "已开启热点转发（已立即生效）"
         else
             echo "已开启热点转发（将在 WireGuard 启动时生效）"
         fi
     else
         rm -f "$AP_ACCESS_FLAG"
-        apply_hotspot_rules 0 ""
+        apply_hotspot_rules 0 "" "0"
         echo "已关闭热点转发"
     fi
 }
@@ -695,7 +745,7 @@ status_json() {
     _probe='{}'
     [ -x "$BIN" ] && _probe=$("$BIN" probe 2>/dev/null || echo '{}')
 
-    printf '{"wg":%s,"probe":%s,"meta":{"active_profile":"%s","boot_enabled":%s,"hotspot_enabled":%s,"sfp_state":"%s","wan_table":"%s","lan_iface":"%s","ddns_watch_running":%s,"wg_mode":"%s","default_mtu":"%s","disable_sfp_on_start":%s,"disable_snat":%s,"hotspot_dns_redirect":%s,"allow_inbound_port":%s,"ddns_watch":%s,"ddns_interval":"%s"}}\n' \
+    printf '{"wg":%s,"probe":%s,"meta":{"active_profile":"%s","boot_enabled":%s,"hotspot_enabled":%s,"sfp_state":"%s","wan_table":"%s","lan_iface":"%s","ddns_watch_running":%s,"wg_mode":"%s","default_mtu":"%s","disable_sfp_on_start":%s,"disable_snat":%s,"hotspot_dns_redirect":%s,"ipv6_default_route":%s,"block_hotspot_ipv6":%s,"allow_inbound_port":%s,"ddns_watch":%s,"ddns_interval":"%s"}}\n' \
         "$_wg_json" \
         "$_probe" \
         "$_prof" \
@@ -710,6 +760,8 @@ status_json() {
         "$([ "$DISABLE_SFP_ON_START" = "true" ] && echo true || echo false)" \
         "$([ "$DISABLE_SNAT" = "true" ] && echo true || echo false)" \
         "$([ "$HOTSPOT_DNS_REDIRECT" = "true" ] && echo true || echo false)" \
+        "$([ "$IPV6_DEFAULT_ROUTE" = "true" ] && echo true || echo false)" \
+        "$([ "$BLOCK_HOTSPOT_IPV6" = "true" ] && echo true || echo false)" \
         "$([ "$ALLOW_INBOUND_PORT" = "true" ] && echo true || echo false)" \
         "$([ "$DDNS_WATCH" = "true" ] && echo true || echo false)" \
         "$DDNS_INTERVAL"
@@ -778,11 +830,13 @@ diag() {
     ip -6 route show table "$WG_TABLE" 2>&1
     echo ""
     echo "=== 5. 防火墙规则 (WG_*) ==="
-    iptables -w -S WG_HOTSPOT 2>/dev/null || echo "WG_HOTSPOT: 未启用"
-    iptables -w -t nat -S WG_NAT 2>/dev/null || echo "WG_NAT: 未启用"
-    iptables -w -t nat -S WG_DNS 2>/dev/null || echo "WG_DNS: 未启用"
-    iptables -w -t mangle -S WG_MSS 2>/dev/null || echo "WG_MSS: 未启用"
-    iptables -w -S WG_INPUT 2>/dev/null || echo "WG_INPUT: 未启用"
+    iptables -w -S WG_HOTSPOT 2>/dev/null || echo "WG_HOTSPOT(v4): 未启用"
+    iptables -w -t nat -S WG_NAT 2>/dev/null || echo "WG_NAT(v4): 未启用"
+    iptables -w -t nat -S WG_DNS 2>/dev/null || echo "WG_DNS(v4): 未启用"
+    iptables -w -t mangle -S WG_MSS 2>/dev/null || echo "WG_MSS(v4): 未启用"
+    iptables -w -S WG_INPUT 2>/dev/null || echo "WG_INPUT(v4): 未启用"
+    ip6tables -w -S WG_HOTSPOT 2>/dev/null || echo "WG_HOTSPOT(v6): 未启用"
+    ip6tables -w -S WG_DNS6 2>/dev/null || echo "WG_DNS6(v6): 未启用"
 }
 
 case "$1" in
